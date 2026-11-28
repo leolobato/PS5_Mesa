@@ -316,6 +316,15 @@ wsi_device_init(struct wsi_device *wsi,
             driQueryOptionb(dri_options, "vk_wsi_disable_unordered_submits");
       }
 
+#if defined(MESA_WSI_VIDEOOUT) && !defined(VK_USE_PLATFORM_XCB_KHR)
+      /* The PS5's display (wsi_common_videoout.c) honours the X11 option
+       * the entries of games that refuse extra images already set. */
+      if (driCheckOption(dri_options, "vk_x11_strict_image_count", DRI_BOOL)) {
+         wsi->x11.strict_imageCount =
+            driQueryOptionb(dri_options, "vk_x11_strict_image_count");
+      }
+#endif
+
    }
 
    /* can_present_on_device is a function pointer used to determine if images

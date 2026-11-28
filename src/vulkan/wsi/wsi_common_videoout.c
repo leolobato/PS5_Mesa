@@ -1744,7 +1744,12 @@ videoout_surface_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device
    const bool scaled = !wsi_videoout_extent_equal(target, extent);
 
    uint32_t set = 0;
-   const uint32_t num_images = MAX2(pCreateInfo->minImageCount, 3);
+   /* Three at least, so one can be drawn while one is shown and one waits
+    * for its flip; exactly the count asked for (the surface's minimum at
+    * least) for an application with vk_x11_strict_image_count, which refuses
+    * a swapchain with more images than it asked for. */
+   const uint32_t num_images = wsi_device->x11.strict_imageCount ? MAX2(pCreateInfo->minImageCount, 2)
+                                                                 : MAX2(pCreateInfo->minImageCount, 3);
    mtx_lock(&out->lock);
    struct wsi_videoout_swapchain *old =
       (struct wsi_videoout_swapchain *)wsi_swapchain_from_handle(pCreateInfo->oldSwapchain);
