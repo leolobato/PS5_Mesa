@@ -7997,6 +7997,10 @@ radv_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegi
 
    radv_init_default_state(cmd_buffer);
 
+   /* Generated commands may have been preprocessed by an earlier command
+    * buffer the GPU has not finished yet (radv_dgc_wait_if_due). */
+   cmd_buffer->state.dgc_wait_due = true;
+
    if (cmd_buffer->qf == RADV_QUEUE_COMPUTE || device->vk.enabled_features.taskShader) {
       uint32_t pred_value = 0;
       uint32_t pred_offset;
@@ -10122,6 +10126,9 @@ radv_invalidate_state(struct radv_cmd_buffer *cmd_buffer)
    uint32_t active_occlusion_queries_save = cmd_buffer->state.active_occlusion_queries;
    uint32_t perfect_occlusion_queries_enabled_save = cmd_buffer->state.perfect_occlusion_queries_enabled;
    bool uses_draw_indirect = cmd_buffer->state.uses_draw_indirect;
+   /* A wait still due for generated commands stays due (radv_dgc_wait_if_due). */
+   const bool dgc_wait_due = cmd_buffer->state.dgc_wait_due;
+   const bool dgc_preprocessed = cmd_buffer->state.dgc_preprocessed;
 
    /* From the Vulkan spec 1.4.349:
     *
@@ -10140,6 +10147,8 @@ radv_invalidate_state(struct radv_cmd_buffer *cmd_buffer)
    cmd_buffer->state.active_occlusion_queries = active_occlusion_queries_save;
    cmd_buffer->state.perfect_occlusion_queries_enabled = perfect_occlusion_queries_enabled_save;
    cmd_buffer->state.uses_draw_indirect = uses_draw_indirect;
+   cmd_buffer->state.dgc_wait_due = dgc_wait_due;
+   cmd_buffer->state.dgc_preprocessed = dgc_preprocessed;
 
    radv_mark_descriptors_dirty(cmd_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
    radv_mark_descriptors_dirty(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -10244,6 +10253,7 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
       device->ws->cs_execute_secondary(primary_cs->b, secondary_cs->b, allow_ib2);
 
       primary->state.uses_draw_indirect |= secondary->state.uses_draw_indirect;
+      primary->state.dgc_wait_due |= secondary->state.dgc_preprocessed;
 
       for (uint32_t reg = 0; reg < AC_NUM_ALL_TRACKED_REGS; reg++) {
          if (!BITSET_TEST(secondary_cs->tracked_regs.reg_saved_mask, reg))
@@ -13931,24 +13941,29 @@ radv_bind_graphics_shaders(struct radv_cmd_buffer *cmd_buffer)
  * split starts with the same preamble. State that re-emission does not
  * restore (streamout, conditional rendering, active queries, an inherited
  * render pass) defers the split until it ends. */
-void
-radv_split_cmd_stream_if_due(struct radv_cmd_buffer *cmd_buffer)
+static bool
+radv_cmd_stream_can_split(const struct radv_cmd_state *state)
+{
+   return !(state->streamout.streamout_enabled || state->streamout.hw_enabled_mask || state->cond_render.enabled ||
+            state->active_occlusion_queries || state->active_pipeline_queries ||
+            state->active_emulated_pipeline_queries || state->active_pipeline_ace_queries ||
+            state->active_prims_gen_queries || state->active_prims_xfb_queries ||
+            state->active_emulated_prims_gen_queries || state->active_emulated_prims_xfb_queries ||
+            (state->render.active && !state->render.has_image_views));
+}
+
+static void
+radv_split_cmd_stream(struct radv_cmd_buffer *cmd_buffer, bool wait)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const struct radv_physical_device *pdev = radv_device_physical(device);
    struct radv_cmd_state *state = &cmd_buffer->state;
    struct radv_cmd_stream *cs = cmd_buffer->cs;
 
-   if (likely(!device->ws->cs_split_due) || !device->ws->cs_split_due(cs->b))
-      return;
-   if (state->streamout.streamout_enabled || state->streamout.hw_enabled_mask || state->cond_render.enabled ||
-       state->active_occlusion_queries || state->active_pipeline_queries || state->active_emulated_pipeline_queries ||
-       state->active_pipeline_ace_queries || state->active_prims_gen_queries || state->active_prims_xfb_queries ||
-       state->active_emulated_prims_gen_queries || state->active_emulated_prims_xfb_queries ||
-       (state->render.active && !state->render.has_image_views))
-      return;
-
-   device->ws->cs_split(cs->b);
+   if (wait)
+      device->ws->cs_dgc_wait(cs->b);
+   else
+      device->ws->cs_split(cs->b);
 
    /* What the hardware holds is what a command buffer begins with. */
    ac_init_tracked_regs(&cs->tracked_regs, &pdev->info, false);
@@ -13992,6 +14007,44 @@ radv_split_cmd_stream_if_due(struct radv_cmd_buffer *cmd_buffer)
    cmd_buffer->push_constant_stages |= VK_SHADER_STAGE_ALL;
    if (state->render.active)
       radv_emit_rendering_area(cmd_buffer);
+}
+
+void
+radv_split_cmd_stream_if_due(struct radv_cmd_buffer *cmd_buffer)
+{
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+
+   if (likely(!device->ws->cs_split_due) || !device->ws->cs_split_due(cmd_buffer->cs->b))
+      return;
+   if (!radv_cmd_stream_can_split(&cmd_buffer->state))
+      return;
+   radv_split_cmd_stream(cmd_buffer, false);
+}
+
+/* A winsys that copies generated commands into the submission (cs_dgc_wait)
+ * reads them on the CPU, so the GPU must have finished writing them first: the
+ * stream is split where the submission waits for the GPU, and the command
+ * buffer re-emits its state after it as at any split. One wait serves every
+ * execution until the next preprocess. Returns false when the stream cannot be
+ * split here (state a split does not restore is active), so the generated
+ * commands cannot be read. */
+bool
+radv_dgc_wait_if_due(struct radv_cmd_buffer *cmd_buffer)
+{
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+
+   if (!device->ws->cs_dgc_wait || !cmd_buffer->state.dgc_wait_due)
+      return true;
+   if (!radv_cmd_stream_can_split(&cmd_buffer->state))
+      return false;
+
+   /* The preprocess's writes reach memory before the submission's end. */
+   cmd_buffer->state.flush_bits |= RADV_CMD_FLAG_CS_PARTIAL_FLUSH | RADV_CMD_FLAG_WB_L2;
+   radv_emit_cache_flush(cmd_buffer);
+
+   radv_split_cmd_stream(cmd_buffer, true);
+   cmd_buffer->state.dgc_wait_due = false;
+   return true;
 }
 
 /* MUST inline this function to avoid massive perf loss in drawoverhead */
@@ -15904,6 +15957,19 @@ radv_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer, VkBool32 isPr
       }
 
       cmd_buffer->state.flush_bits |= RADV_CMD_FLAG_CS_PARTIAL_FLUSH | RADV_CMD_FLAG_INV_VCACHE | RADV_CMD_FLAG_INV_L2;
+   }
+
+   if (!radv_dgc_wait_if_due(cmd_buffer)) {
+      /* The generated commands cannot be read here: they are left out. */
+      static bool reported;
+      if (!reported) {
+         reported = true;
+         fprintf(stderr, "radv: generated commands skipped: the stream cannot be split under conditional rendering, "
+                         "an active query, streamout or an inherited render pass\n");
+      }
+      if (use_predication)
+         radv_end_conditional_rendering(cmd_buffer);
+      return;
    }
 
    /* Make sure the DGC ACE IB will wait for the DGC prepare shader before the execution

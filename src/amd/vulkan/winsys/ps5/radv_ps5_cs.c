@@ -22,7 +22,15 @@
  * packet that writes the submission's sequence number to the marker.
  *
  * Every chunk boundary is a packet boundary, which is where a submission too
- * large for one AGC submission is split. */
+ * large for one AGC submission is split.
+ *
+ * Device-generated commands, which RADV runs as an INDIRECT_BUFFER into the
+ * buffer a compute shader wrote them to, are copied too: the stream records
+ * where the submission waits for the GPU (cs_dgc_wait, a split RADV re-emits
+ * its state after) and where each generated command buffer runs
+ * (cs_chain_dgc_ib). The submission goes to the GPU up to the wait, the CPU
+ * waits for it, and the generated words are copied in place of the
+ * INDIRECT_BUFFER when the rest is. */
 
 #define RADV_PS5_CS_INITIAL_DW (20 * 1024)
 #define RADV_PS5_CS_MAX_CHUNK_DW (256u * 1024)
@@ -65,6 +73,7 @@ radv_ps5_cs_create(struct radeon_winsys *rws, enum amd_ip_type ip_type, bool is_
    cs->is_secondary = is_secondary;
    cs->status = VK_SUCCESS;
    util_dynarray_init(&cs->chunks, NULL);
+   util_dynarray_init(&cs->marks, NULL);
    if (!radv_ps5_cs_alloc(cs, RADV_PS5_CS_INITIAL_DW)) {
       free(cs);
       return NULL;
@@ -87,6 +96,7 @@ radv_ps5_cs_destroy(struct ac_cmdbuf *base)
    struct radv_ps5_cs *const cs = radv_ps5_cs(base);
    radv_ps5_cs_free_chunks(cs);
    util_dynarray_fini(&cs->chunks);
+   util_dynarray_fini(&cs->marks);
    free(cs->base.buf);
    free(cs);
 }
@@ -169,6 +179,7 @@ radv_ps5_cs_reset(struct ac_cmdbuf *base)
 {
    struct radv_ps5_cs *const cs = radv_ps5_cs(base);
    radv_ps5_cs_free_chunks(cs);
+   util_dynarray_clear(&cs->marks);
    cs->base.cdw = 0;
    cs->base.reserved_dw = 0;
    cs->buf_starts_submission = false;
@@ -243,6 +254,32 @@ radv_ps5_cs_split(struct ac_cmdbuf *base)
    cs->split_at = radv_ps5_cs_words(cs);
 }
 
+/* Records a mark; false (and the stream failed) without memory for it. */
+static bool
+radv_ps5_cs_add_mark(struct radv_ps5_cs *cs, struct radv_ps5_cs_mark mark)
+{
+   struct radv_ps5_cs_mark *const slot = util_dynarray_grow(&cs->marks, struct radv_ps5_cs_mark, 1);
+   if (!slot) {
+      cs->status = VK_ERROR_OUT_OF_HOST_MEMORY;
+      return false;
+   }
+   *slot = mark;
+   return true;
+}
+
+/* The submission waits here for the GPU to finish everything before: the
+ * words from here on may start an AGC submission, as at cs_split. */
+static void
+radv_ps5_cs_dgc_wait(struct ac_cmdbuf *base)
+{
+   struct radv_ps5_cs *const cs = radv_ps5_cs(base);
+   if (cs->status != VK_SUCCESS)
+      return;
+   if (!radv_ps5_cs_add_mark(cs, (struct radv_ps5_cs_mark){.pos = radv_ps5_cs_words(cs)}))
+      return;
+   cs->split_at = radv_ps5_cs_words(cs);
+}
+
 static void
 radv_ps5_cs_execute_secondary(struct ac_cmdbuf *parent_base, struct ac_cmdbuf *child_base, bool allow_ib2)
 {
@@ -251,6 +288,14 @@ radv_ps5_cs_execute_secondary(struct ac_cmdbuf *parent_base, struct ac_cmdbuf *c
    struct radv_ps5_cs *const child = radv_ps5_cs(child_base);
    if (parent->status != VK_SUCCESS || child->status != VK_SUCCESS)
       return;
+   /* The child's marks land where its words do. */
+   const uint32_t base_pos = radv_ps5_cs_words(parent);
+   util_dynarray_foreach (&child->marks, struct radv_ps5_cs_mark, mark) {
+      struct radv_ps5_cs_mark moved = *mark;
+      moved.pos += base_pos;
+      if (!radv_ps5_cs_add_mark(parent, moved))
+         return;
+   }
    /* Each of the child's chunks lands whole in one chunk of the parent, so
     * the parent's chunk boundaries stay packet boundaries, and the child's
     * splits become the parent's. */
@@ -283,12 +328,23 @@ radv_ps5_cs_execute_ib(struct ac_cmdbuf *cs, struct radeon_winsys_bo *bo, const 
    radv_ps5_cs(cs)->status = VK_ERROR_FEATURE_NOT_PRESENT;
 }
 
+/* A generated command buffer: its words are copied into the submission here,
+ * after the wait RADV recorded before it (cs_dgc_wait). Graphics only: the
+ * trailer that chains back a compute queue's buffer is not needed, and RADV
+ * does not predicate generated commands it does not run as an
+ * INDIRECT_BUFFER (radv_use_dgc_predication). */
 static void
-radv_ps5_cs_chain_dgc_ib(struct ac_cmdbuf *cs, uint64_t va, uint32_t cdw, uint64_t trailer_va, const bool predicate)
+radv_ps5_cs_chain_dgc_ib(struct ac_cmdbuf *base, uint64_t va, uint32_t cdw, uint64_t trailer_va, const bool predicate)
 {
-   (void)va;
+   struct radv_ps5_cs *const cs = radv_ps5_cs(base);
    (void)trailer_va;
-   radv_ps5_cs_execute_ib(cs, NULL, 0, cdw, predicate);
+   if (cs->ip_type != AMD_IP_GFX || predicate) {
+      radv_ps5_cs_execute_ib(base, NULL, va, cdw, predicate);
+      return;
+   }
+   if (cs->status != VK_SUCCESS || !cdw)
+      return;
+   radv_ps5_cs_add_mark(cs, (struct radv_ps5_cs_mark){.pos = radv_ps5_cs_words(cs), .dgc_dw = cdw, .dgc_va = va});
 }
 
 static void
@@ -459,22 +515,131 @@ struct radv_ps5_unit {
    bool starts_part;
 };
 
-/* The words of a stream in submission order, as chunks (the current one last). */
+/* One chunk's words as pieces, cut at the marks inside it or at its end: a
+ * wait becomes an empty piece that starts a submission and waits, a generated
+ * command buffer a piece of its own. */
+static void
+radv_ps5_chunk_pieces(const struct radv_ps5_cs_chunk *chunk, uint32_t start, const struct radv_ps5_cs_mark **mark,
+                      const struct radv_ps5_cs_mark *marks_end, struct util_dynarray *pieces)
+{
+   uint32_t done = 0;
+   bool starts = chunk->starts_submission;
+   while (*mark < marks_end && (*mark)->pos <= start + chunk->cdw) {
+      const uint32_t at = (*mark)->pos - start;
+      if (at > done) {
+         util_dynarray_append(pieces, ((struct radv_ps5_cs_chunk){
+                                         .words = chunk->words + done,
+                                         .cdw = at - done,
+                                         .starts_submission = starts,
+                                      }));
+         starts = false;
+         done = at;
+      }
+      if ((*mark)->dgc_dw)
+         util_dynarray_append(pieces, ((struct radv_ps5_cs_chunk){
+                                         .starts_submission = starts,
+                                         .dgc_va = (*mark)->dgc_va,
+                                         .dgc_dw = (*mark)->dgc_dw,
+                                      }));
+      else
+         util_dynarray_append(pieces, ((struct radv_ps5_cs_chunk){.starts_submission = true, .waits = true}));
+      starts = false;
+      ++*mark;
+   }
+   if (chunk->cdw > done)
+      util_dynarray_append(pieces, ((struct radv_ps5_cs_chunk){
+                                      .words = chunk->words + done,
+                                      .cdw = chunk->cdw - done,
+                                      .starts_submission = starts,
+                                   }));
+   else if (starts)
+      util_dynarray_append(pieces, ((struct radv_ps5_cs_chunk){.starts_submission = true}));
+}
+
+/* The words of a stream in submission order, as chunks (the current one last),
+ * cut at its marks. The first piece starts a submission: the GPU state is the
+ * preamble's where a stream starts. */
 static void
 radv_ps5_stream_pieces(const struct radv_ps5_cs *cs, struct util_dynarray *pieces)
 {
+   const unsigned first = util_dynarray_num_elements(pieces, struct radv_ps5_cs_chunk);
+   const struct radv_ps5_cs_mark *mark = util_dynarray_begin(&cs->marks);
+   const struct radv_ps5_cs_mark *const marks_end = util_dynarray_end(&cs->marks);
+   uint32_t start = 0;
    util_dynarray_foreach (&cs->chunks, struct radv_ps5_cs_chunk, chunk) {
-      if (chunk->cdw)
-         util_dynarray_append(pieces, *chunk);
-      else if (chunk->starts_submission)
-         util_dynarray_append(pieces, ((struct radv_ps5_cs_chunk){.starts_submission = true}));
+      radv_ps5_chunk_pieces(chunk, start, &mark, marks_end, pieces);
+      start += chunk->cdw;
    }
-   util_dynarray_append(pieces, ((struct radv_ps5_cs_chunk){
-                                   .words = cs->base.buf,
-                                   .cdw = cs->base.cdw,
-                                   .max_dw = cs->base.max_dw,
-                                   .starts_submission = cs->buf_starts_submission,
-                                }));
+   const struct radv_ps5_cs_chunk current = {
+      .words = cs->base.buf,
+      .cdw = cs->base.cdw,
+      .starts_submission = cs->buf_starts_submission,
+   };
+   radv_ps5_chunk_pieces(&current, start, &mark, marks_end, pieces);
+   if (util_dynarray_num_elements(pieces, struct radv_ps5_cs_chunk) == first)
+      util_dynarray_append(pieces, ((struct radv_ps5_cs_chunk){0}));
+   util_dynarray_element(pieces, struct radv_ps5_cs_chunk, first)->starts_submission = true;
+}
+
+/* The INDIRECT_BUFFER packet: header, address low and high, control (the size
+ * in words, bit 20 CHAIN). */
+#define RADV_PS5_IB_WORDS 4
+#define RADV_PS5_DGC_INVALID UINT32_MAX
+
+/* The words a generated command buffer runs, copied to at (counted only when
+ * at is NULL): its packets as they are, with each INDIRECT_BUFFER in it
+ * replaced by the words that buffer runs -- RADV's generated buffers call
+ * their commands from a preamble that holds the count the GPU wrote, and chain
+ * from one sequence to the next past 65,536 sequences. A chain continues in its
+ * target and ends the buffer it is in. At most budget words; returns
+ * RADV_PS5_DGC_INVALID for words that do not parse, a call inside a call, or
+ * more than budget words. The memory is the GPU's, mapped at its GPU address. */
+static uint32_t
+radv_ps5_dgc_words(uint32_t *at, uint64_t va, uint32_t cdw, unsigned depth, uint32_t budget)
+{
+   uint32_t out = 0;
+   for (uint32_t chains = 0;; chains++) {
+      const uint32_t *const words = (const uint32_t *)(uintptr_t)va;
+      if (!words || chains > (1u << 20) || cdw > budget)
+         return RADV_PS5_DGC_INVALID;
+      /* The GPU wrote these words: the CPU reads them past its cache, as it
+       * reads the marker (radv_ps5_queue_poll). The count comes first, so the
+       * copy finds them evicted already. */
+      if (!at)
+         radv_ps5_cpu_flush(words, (size_t)cdw * sizeof(uint32_t));
+      bool chained = false;
+      for (uint32_t pos = 0; pos < cdw && !chained;) {
+         const uint32_t length = radv_ps5_packet_length(words, pos, cdw);
+         if (!length)
+            return RADV_PS5_DGC_INVALID;
+         if (PKT_TYPE_G(words[pos]) == 3 && PKT3_IT_OPCODE_G(words[pos]) == PKT3_INDIRECT_BUFFER &&
+             length == RADV_PS5_IB_WORDS) {
+            const uint64_t target = ((uint64_t)words[pos + 2] << 32 | words[pos + 1]) & ~UINT64_C(3);
+            const uint32_t size = G_3F3_IB_SIZE(words[pos + 3]);
+            if (G_3F3_CHAIN(words[pos + 3])) {
+               va = target;
+               cdw = size;
+               chained = true;
+               continue;
+            }
+            if (depth)
+               return RADV_PS5_DGC_INVALID;
+            const uint32_t called = radv_ps5_dgc_words(at ? at + out : NULL, target, size, depth + 1, budget - out);
+            if (called == RADV_PS5_DGC_INVALID)
+               return called;
+            out += called;
+         } else {
+            if (length > budget - out)
+               return RADV_PS5_DGC_INVALID;
+            if (at)
+               memcpy(at + out, words + pos, (size_t)length * sizeof(uint32_t));
+            out += length;
+         }
+         pos += length;
+      }
+      if (!chained)
+         return out;
+   }
 }
 
 static uint32_t
@@ -566,6 +731,130 @@ radv_ps5_trace_piece(uint32_t *at, const uint32_t *words, uint32_t cdw, uint64_t
    return out;
 }
 
+/* Words in a piece: a stream's own (with breadcrumbs when tracing), or those
+ * a generated command buffer runs, which the GPU has written by now. A
+ * generated command buffer whose words cannot be read is left out. */
+static uint32_t
+radv_ps5_piece_words(struct radv_ps5_cs_chunk *piece, uint32_t *at, bool trace, uint64_t trace_address, uint64_t seq,
+                     uint32_t *crumbs)
+{
+   if (piece->dgc_dw) {
+      if (!at) {
+         piece->cdw = radv_ps5_dgc_words(NULL, piece->dgc_va, piece->dgc_dw, 0, RADV_PS5_SUBMIT_MAX_DW);
+         if (piece->cdw == RADV_PS5_DGC_INVALID) {
+            fprintf(stderr, "radv/ps5: generated commands at 0x%llx (%u words) do not parse; left out\n",
+                    (unsigned long long)piece->dgc_va, piece->dgc_dw);
+            piece->cdw = 0;
+         }
+         return piece->cdw;
+      }
+      return piece->cdw ? radv_ps5_dgc_words(at, piece->dgc_va, piece->dgc_dw, 0, RADV_PS5_SUBMIT_MAX_DW) : 0;
+   }
+   if (trace)
+      return radv_ps5_trace_piece(at, piece->words, piece->cdw, trace_address, seq, crumbs);
+   if (at)
+      memcpy(at, piece->words, (size_t)piece->cdw * sizeof(uint32_t));
+   return piece->cdw;
+}
+
+/* Pieces [first, end) as one submission to the GPU, with a sequence number of
+ * its own (*seq): the initial preambles (every submission starts from the
+ * state they set, as each amdgpu submission does), the pieces, then the
+ * completion. The pieces are cut into units; units go into one AGC submission
+ * as long as they fit, and each further AGC submission starts with the
+ * preambles again. Called with the submit lock held. */
+static VkResult
+radv_ps5_submit_segment(struct radv_ps5_queue *queue, const struct radv_winsys_submit_info *submit,
+                        struct radv_ps5_cs_chunk *pieces, unsigned first, unsigned end, bool trace, uint64_t *seq_out)
+{
+   const uint32_t preamble_words = radv_ps5_count_streams(submit->initial_preamble_cs, submit->initial_preamble_count);
+   const uint64_t trace_address = (uint64_t)(uintptr_t)queue->marker_memory.cpu + RADV_PS5_TRACE_OFFSET;
+   const uint64_t seq = queue->submitted_seq + 1;
+   uint32_t crumbs = 0;
+   struct util_dynarray units;
+   util_dynarray_init(&units, NULL);
+   for (unsigned p = first; p < end; p++) {
+      struct radv_ps5_cs_chunk *const piece = &pieces[p];
+      if (p == first || piece->starts_submission)
+         util_dynarray_append(&units, ((struct radv_ps5_unit){.first_piece = p}));
+      util_dynarray_last_ptr(&units, struct radv_ps5_unit)->words +=
+         radv_ps5_piece_words(piece, NULL, trace, trace_address, seq, &crumbs);
+   }
+
+   /* Plan: which unit starts each AGC submission, and the words in all. */
+   const unsigned unit_count = util_dynarray_num_elements(&units, struct radv_ps5_unit);
+   const uint32_t room = RADV_PS5_SUBMIT_MAX_DW - RADV_PS5_COMPLETION_WORDS;
+   uint32_t count = preamble_words + RADV_PS5_COMPLETION_WORDS;
+   uint32_t fill = preamble_words;
+   bool too_large = false;
+   for (unsigned u = 0; u < unit_count; u++) {
+      struct radv_ps5_unit *const unit = util_dynarray_element(&units, struct radv_ps5_unit, u);
+      if (preamble_words + unit->words > room)
+         too_large = true;
+      if (fill > preamble_words && fill + unit->words > room) {
+         unit->starts_part = true;
+         count += preamble_words;
+         fill = preamble_words;
+      }
+      fill += unit->words;
+      count += unit->words;
+   }
+
+   uint32_t *const words = too_large ? NULL : radv_ps5_queue_claim(queue, count, seq);
+   if (!words) {
+      util_dynarray_fini(&units);
+      if (too_large)
+         fprintf(stderr, "radv/ps5: a submission holds more words between two splits than one AGC submission can\n");
+      return VK_ERROR_DEVICE_LOST;
+   }
+
+   struct util_dynarray starts;
+   util_dynarray_init(&starts, NULL);
+   util_dynarray_append(&starts, 0u);
+   uint32_t *at = radv_ps5_copy_streams(words, submit->initial_preamble_cs, submit->initial_preamble_count);
+   crumbs = 0;
+   for (unsigned u = 0; u < unit_count; u++) {
+      const struct radv_ps5_unit *const unit = util_dynarray_element(&units, struct radv_ps5_unit, u);
+      if (unit->starts_part) {
+         util_dynarray_append(&starts, (uint32_t)(at - words));
+         at = radv_ps5_copy_streams(at, submit->initial_preamble_cs, submit->initial_preamble_count);
+      }
+      const unsigned unit_end =
+         u + 1 < unit_count ? util_dynarray_element(&units, struct radv_ps5_unit, u + 1)->first_piece : end;
+      for (unsigned p = unit->first_piece; p < unit_end; p++)
+         at += radv_ps5_piece_words(&pieces[p], at, trace, trace_address, seq, &crumbs);
+   }
+   radv_ps5_completion_words(at, (uint64_t)(uintptr_t)queue->marker, (uint32_t)seq);
+   at += RADV_PS5_COMPLETION_WORDS;
+   assert((uint32_t)(at - words) == count);
+   util_dynarray_fini(&units);
+
+   p_atomic_set(&queue->submitted_seq, seq);
+   *seq_out = seq;
+   int submitted = 0;
+   const unsigned parts = util_dynarray_num_elements(&starts, uint32_t);
+   /* The claim is the newest record. */
+   struct radv_ps5_in_flight *const record =
+      &queue->in_flight[(queue->in_flight_first + queue->in_flight_count - 1) % RADV_PS5_MAX_IN_FLIGHT];
+   assert(record->seq == seq);
+   record->parts = parts;
+   record->submitted_ns = os_time_get_nano();
+   p_atomic_set(&queue->agc_submit_ns, record->submitted_ns);
+   p_atomic_set(&queue->agc_submit_seq, seq);
+   for (unsigned i = 0; i < parts && submitted == 0; i++) {
+      const uint32_t start = *util_dynarray_element(&starts, uint32_t, i);
+      const uint32_t stop = i + 1 < parts ? *util_dynarray_element(&starts, uint32_t, i + 1) : count;
+      submitted = radv_ps5_submit(words + start, stop - start, queue->marker, (uint32_t)seq);
+   }
+   p_atomic_set(&queue->agc_submit_seq, 0);
+   util_dynarray_fini(&starts);
+   if (submitted != 0) {
+      fprintf(stderr, "radv/ps5: sceAgcDriverSubmitDcb failed: 0x%08x\n", (unsigned)submitted);
+      return VK_ERROR_DEVICE_LOST;
+   }
+   return VK_SUCCESS;
+}
+
 static VkResult
 radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_submit_info *submit, uint32_t wait_count,
                    const struct vk_sync_wait *waits, uint32_t signal_count, const struct vk_sync_signal *signals)
@@ -618,115 +907,44 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
       return VK_SUCCESS;
    }
 
-   /* The initial preambles (every submission starts from the state they set,
-    * as each amdgpu submission does), the streams, the postambles, then the
-    * completion. The streams and postambles are cut into units; units go
-    * into one AGC submission as long as they fit, and each further AGC
-    * submission starts with the preambles again. */
-   const uint32_t preamble_words = radv_ps5_count_streams(submit->initial_preamble_cs, submit->initial_preamble_count);
+   /* Every stream and postamble as pieces, cut at the waits and generated
+    * command buffers they recorded. A wait ends a segment: the segment goes to
+    * the GPU and the CPU waits for it before the next one is copied, so the
+    * generated words the next one copies are written. */
    const bool trace = radv_ps5_trace_enabled();
-   const uint64_t trace_address = (uint64_t)(uintptr_t)queue->marker_memory.cpu + RADV_PS5_TRACE_OFFSET;
-   const uint64_t seq = queue->submitted_seq + 1;
-   uint32_t crumbs = 0;
-   struct util_dynarray pieces, units;
+   struct util_dynarray pieces;
    util_dynarray_init(&pieces, NULL);
-   util_dynarray_init(&units, NULL);
    for (unsigned i = 0; i < submit->cs_count + submit->postamble_count; i++) {
       struct ac_cmdbuf *const stream =
          i < submit->cs_count ? submit->cs_array[i] : submit->postamble_cs[i - submit->cs_count];
-      const unsigned first = util_dynarray_num_elements(&pieces, struct radv_ps5_cs_chunk);
       radv_ps5_stream_pieces(radv_ps5_cs(stream), &pieces);
-      const unsigned end = util_dynarray_num_elements(&pieces, struct radv_ps5_cs_chunk);
-      for (unsigned p = first; p < end; p++) {
-         struct radv_ps5_cs_chunk *const piece = util_dynarray_element(&pieces, struct radv_ps5_cs_chunk, p);
-         if (p == first || piece->starts_submission)
-            util_dynarray_append(&units, ((struct radv_ps5_unit){.first_piece = p}));
-         util_dynarray_last_ptr(&units, struct radv_ps5_unit)->words +=
-            trace ? radv_ps5_trace_piece(NULL, piece->words, piece->cdw, trace_address, seq, &crumbs) : piece->cdw;
-      }
    }
 
-   /* Plan: which unit starts each AGC submission, and the words in all. */
-   const unsigned unit_count = util_dynarray_num_elements(&units, struct radv_ps5_unit);
-   const uint32_t room = RADV_PS5_SUBMIT_MAX_DW - RADV_PS5_COMPLETION_WORDS;
-   uint32_t count = preamble_words + RADV_PS5_COMPLETION_WORDS;
-   uint32_t fill = preamble_words;
-   bool too_large = false;
-   for (unsigned u = 0; u < unit_count; u++) {
-      struct radv_ps5_unit *const unit = util_dynarray_element(&units, struct radv_ps5_unit, u);
-      if (preamble_words + unit->words > room)
-         too_large = true;
-      if (fill > preamble_words && fill + unit->words > room) {
-         unit->starts_part = true;
-         count += preamble_words;
-         fill = preamble_words;
+   struct radv_ps5_cs_chunk *const all = util_dynarray_begin(&pieces);
+   const unsigned piece_count = util_dynarray_num_elements(&pieces, struct radv_ps5_cs_chunk);
+   uint64_t seq = 0;
+   result = VK_SUCCESS;
+   for (unsigned first = 0; first < piece_count && result == VK_SUCCESS;) {
+      unsigned end = first + 1;
+      bool generated = all[first].dgc_dw != 0;
+      for (; end < piece_count && !all[end].waits; end++)
+         generated |= all[end].dgc_dw != 0;
+      /* Generated commands are read only once everything before them has run:
+       * this submission's earlier segments, or the earlier submissions (in
+       * which an earlier command buffer may have preprocessed them). */
+      if (all[first].waits || (first == 0 && generated)) {
+         const uint64_t before = seq ? seq : queue->submitted_seq;
+         if (before && !radv_ps5_queue_wait_seq(queue, before, OS_TIMEOUT_INFINITE, "submit (generated commands)"))
+            result = VK_ERROR_DEVICE_LOST;
       }
-      fill += unit->words;
-      count += unit->words;
+      if (result == VK_SUCCESS)
+         result = radv_ps5_submit_segment(queue, submit, all, first, end, trace, &seq);
+      first = end;
    }
-
-   uint32_t *const words = too_large ? NULL : radv_ps5_queue_claim(queue, count, seq);
-   if (!words) {
-      simple_mtx_unlock(&queue->submit_lock);
-      util_dynarray_fini(&pieces);
-      util_dynarray_fini(&units);
-      if (too_large)
-         fprintf(stderr, "radv/ps5: a submission holds more words between two splits than one AGC submission can\n");
-      return VK_ERROR_DEVICE_LOST;
-   }
-
-   struct util_dynarray starts;
-   util_dynarray_init(&starts, NULL);
-   util_dynarray_append(&starts, 0u);
-   uint32_t *at = radv_ps5_copy_streams(words, submit->initial_preamble_cs, submit->initial_preamble_count);
-   crumbs = 0;
-   for (unsigned u = 0; u < unit_count; u++) {
-      const struct radv_ps5_unit *const unit = util_dynarray_element(&units, struct radv_ps5_unit, u);
-      if (unit->starts_part) {
-         util_dynarray_append(&starts, (uint32_t)(at - words));
-         at = radv_ps5_copy_streams(at, submit->initial_preamble_cs, submit->initial_preamble_count);
-      }
-      const unsigned end = u + 1 < unit_count ? util_dynarray_element(&units, struct radv_ps5_unit, u + 1)->first_piece
-                                              : util_dynarray_num_elements(&pieces, struct radv_ps5_cs_chunk);
-      for (unsigned p = unit->first_piece; p < end; p++) {
-         const struct radv_ps5_cs_chunk *const piece = util_dynarray_element(&pieces, struct radv_ps5_cs_chunk, p);
-         if (trace) {
-            at += radv_ps5_trace_piece(at, piece->words, piece->cdw, trace_address, seq, &crumbs);
-         } else {
-            memcpy(at, piece->words, (size_t)piece->cdw * sizeof(uint32_t));
-            at += piece->cdw;
-         }
-      }
-   }
-   radv_ps5_completion_words(at, (uint64_t)(uintptr_t)queue->marker, (uint32_t)seq);
-   at += RADV_PS5_COMPLETION_WORDS;
-   assert((uint32_t)(at - words) == count);
    util_dynarray_fini(&pieces);
-   util_dynarray_fini(&units);
-
-   p_atomic_set(&queue->submitted_seq, seq);
-   int submitted = 0;
-   const unsigned parts = util_dynarray_num_elements(&starts, uint32_t);
-   /* The claim is the newest record. */
-   struct radv_ps5_in_flight *const record =
-      &queue->in_flight[(queue->in_flight_first + queue->in_flight_count - 1) % RADV_PS5_MAX_IN_FLIGHT];
-   assert(record->seq == seq);
-   record->parts = parts;
-   record->submitted_ns = os_time_get_nano();
-   p_atomic_set(&queue->agc_submit_ns, record->submitted_ns);
-   p_atomic_set(&queue->agc_submit_seq, seq);
-   for (unsigned i = 0; i < parts && submitted == 0; i++) {
-      const uint32_t start = *util_dynarray_element(&starts, uint32_t, i);
-      const uint32_t end = i + 1 < parts ? *util_dynarray_element(&starts, uint32_t, i + 1) : count;
-      submitted = radv_ps5_submit(words + start, end - start, queue->marker, (uint32_t)seq);
-   }
-   p_atomic_set(&queue->agc_submit_seq, 0);
-   util_dynarray_fini(&starts);
    simple_mtx_unlock(&queue->submit_lock);
-   if (submitted != 0) {
-      fprintf(stderr, "radv/ps5: sceAgcDriverSubmitDcb failed: 0x%08x\n", (unsigned)submitted);
-      return VK_ERROR_DEVICE_LOST;
-   }
+   if (result != VK_SUCCESS)
+      return result;
    ctx->queue_used[submit->ip_type][submit->queue_index] = true;
    radv_ps5_sync_signal_seq(signal_count, signals, seq);
    return VK_SUCCESS;
@@ -753,4 +971,5 @@ radv_ps5_cs_init_functions(struct radv_ps5_winsys *ws)
    ws->base.cs_pad = radv_ps5_cs_pad;
    ws->base.cs_split_due = radv_ps5_cs_split_due;
    ws->base.cs_split = radv_ps5_cs_split;
+   ws->base.cs_dgc_wait = radv_ps5_cs_dgc_wait;
 }

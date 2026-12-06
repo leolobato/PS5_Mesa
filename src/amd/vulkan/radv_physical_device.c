@@ -730,6 +730,23 @@ radv_get_binning_settings(const struct radv_physical_device *pdev, struct radv_b
    settings->fpovs_per_batch = 63;
 }
 
+/* Device-generated commands run as an INDIRECT_BUFFER the command processor
+ * fetches from the preprocess buffer. The PS5's command processor cannot fetch
+ * one from an application's memory (PS5_Vulkan B8), so its winsys copies the
+ * generated words into the submission once the GPU has written them
+ * (cs_dgc_wait); RADV_PS5_DGC=false leaves the extension out. */
+static bool
+radv_physical_device_has_dgc(const struct radv_physical_device *pdev)
+{
+   if (pdev->info.gfx_level < GFX8)
+      return false;
+#ifdef RADV_PS5
+   return debug_get_bool_option("RADV_PS5_DGC", true);
+#else
+   return pdev->info.has_gpu_written_ibs;
+#endif
+}
+
 static bool
 radv_msrtss_enabled(const struct radv_physical_device *pdev)
 {
@@ -904,7 +921,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device 
       .EXT_descriptor_indexing = true,
       .EXT_device_address_binding_report = true,
       .EXT_device_fault = true,
-      .EXT_device_generated_commands = pdev->info.gfx_level >= GFX8 && pdev->info.has_gpu_written_ibs,
+      .EXT_device_generated_commands = radv_physical_device_has_dgc(pdev),
       .EXT_device_memory_report = true,
       .EXT_discard_rectangles = true,
 #if defined(VK_USE_PLATFORM_DISPLAY_KHR) && !defined(MESA_WSI_VIDEOOUT)
@@ -1596,8 +1613,8 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
       .depthClampControl = true,
 
       /* VK_EXT_device_generated_commands */
-      .deviceGeneratedCommands = pdev->info.has_gpu_written_ibs,
-      .dynamicGeneratedPipelineLayout = pdev->info.has_gpu_written_ibs,
+      .deviceGeneratedCommands = radv_physical_device_has_dgc(pdev),
+      .dynamicGeneratedPipelineLayout = radv_physical_device_has_dgc(pdev),
 
       /* VK_KHR_maintenance8 */
       .maintenance8 = true,

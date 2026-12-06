@@ -3078,6 +3078,13 @@ radv_use_dgc_predication(struct radv_cmd_buffer *cmd_buffer, const VkGeneratedCo
     * when the graphics pipelines has a task shader for the same reason (otherwise the DGC ACE IB
     * would be uninitialized).
     */
+   /* A winsys that copies the generated commands into the submission
+    * (cs_dgc_wait) splits the stream before them, which conditional rendering
+    * forbids; an empty sequence count copies no commands anyway. */
+   const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   if (device->ws->cs_dgc_wait)
+      return false;
+
    return cmd_buffer->qf == RADV_QUEUE_GENERAL && !radv_dgc_get_shader(pipeline_info, eso_info, MESA_SHADER_TASK) &&
           pGeneratedCommandsInfo->sequenceCountAddress != 0 && !cmd_buffer->state.cond_render.enabled;
 }
@@ -3373,6 +3380,10 @@ radv_prepare_dgc(struct radv_cmd_buffer *cmd_buffer, const VkGeneratedCommandsIn
    radv_CmdDispatchBase(radv_cmd_buffer_to_handle(cmd_buffer), 0, 0, 0, block_count, 1, 1);
 
    radv_meta_end(cmd_buffer);
+
+   /* The next execution reads what this wrote (radv_dgc_wait_if_due). */
+   cmd_buffer->state.dgc_wait_due = true;
+   cmd_buffer->state.dgc_preprocessed = true;
 }
 
 static void

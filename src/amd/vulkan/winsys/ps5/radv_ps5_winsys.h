@@ -154,6 +154,21 @@ struct radv_ps5_cs_chunk {
    /* The chunk starts at a split (cs_split): an AGC submission may begin with
     * it, after the preamble. */
    bool starts_submission;
+   /* As a piece of a submission only: the split is a wait (cs_dgc_wait), or
+    * the piece is a generated command buffer, dgc_dw words at dgc_va, whose
+    * words are copied in its place once the GPU has written them. */
+   bool waits;
+   uint64_t dgc_va;
+   uint32_t dgc_dw;
+};
+
+/* A place in a stream, in words from its start, where the submission waits
+ * for the GPU (cs_dgc_wait) or a generated command buffer runs
+ * (cs_chain_dgc_ib, dgc_dw words at dgc_va). */
+struct radv_ps5_cs_mark {
+   uint32_t pos;
+   uint32_t dgc_dw;
+   uint64_t dgc_va;
 };
 
 struct radv_ps5_cs {
@@ -169,6 +184,9 @@ struct radv_ps5_cs {
     * split (or the start) is. */
    bool buf_starts_submission;
    uint32_t split_at;
+   /* Waits and generated command buffers, in stream order
+    * (struct radv_ps5_cs_mark). */
+   struct util_dynarray marks;
 };
 
 static inline struct radv_ps5_cs *

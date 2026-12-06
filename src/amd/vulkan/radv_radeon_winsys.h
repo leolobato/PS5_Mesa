@@ -313,6 +313,15 @@ struct radeon_winsys {
    bool (*cs_split_due)(struct ac_cmdbuf *cs);
    void (*cs_split)(struct ac_cmdbuf *cs);
 
+   /* Only for a winsys that runs device-generated commands by copying them
+    * into the submission, because its command processor cannot fetch an
+    * INDIRECT_BUFFER the application's memory holds (the PS5's); NULL
+    * otherwise. cs_dgc_wait marks a split, as cs_split does, at which the
+    * submission also waits for the GPU to finish everything before it: a
+    * generated command buffer recorded after it (cs_chain_dgc_ib) is read by
+    * the CPU there and its words go into the submission in its place. */
+   void (*cs_dgc_wait)(struct ac_cmdbuf *cs);
+
    /* Only for a winsys whose system software owns the tessellation factor
     * ring's registers (the PS5's); NULL otherwise. The ring a context's
     * submissions use from now on, set before each submission that has one. */

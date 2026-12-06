@@ -399,6 +399,14 @@ struct radv_cmd_state {
    struct radv_vertex_buffer_state vertex_buffer;
    struct radv_index_buffer_state index_buffer;
    struct radv_cond_render_state cond_render;
+
+   /* A winsys that copies generated commands (cs_dgc_wait) must wait for the
+    * GPU before the next execution reads them: a preprocess was recorded
+    * since the last wait, or one may precede this command buffer. */
+   bool dgc_wait_due;
+   /* This command buffer recorded a preprocess: a primary that executes it
+    * must wait before its own next execution. */
+   bool dgc_preprocessed;
    struct radv_rendering_state render;
    struct radv_meta_saved_state meta;
 
@@ -851,6 +859,8 @@ uint32_t radv_init_dcc(struct radv_cmd_buffer *cmd_buffer, struct radv_image *im
 void radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer);
 
 void radv_split_cmd_stream_if_due(struct radv_cmd_buffer *cmd_buffer);
+
+bool radv_dgc_wait_if_due(struct radv_cmd_buffer *cmd_buffer);
 
 void radv_emit_set_predication_state(struct radv_cmd_buffer *cmd_buffer, bool draw_visible, unsigned pred_op,
                                      uint64_t va);

@@ -916,7 +916,8 @@ radv_ps5_describe_gpu(struct radeon_info *info, bool compiler_compat_mode)
     * ring sizes are too is unmeasured. */
    info->has_legacy_gs = false;
    /* An INDIRECT_BUFFER into title memory faulted the GPU (PS5_Vulkan B8), so
-    * the command buffers device-generated commands write cannot run. */
+    * the command buffers device-generated commands write cannot run as one:
+    * the winsys copies their words into the submission instead (cs_dgc_wait). */
    info->has_gpu_written_ibs = false;
    /* VideoOut scans out 64 KiB R_X tiles (tiling 0) with no pipe or bank
     * swizzle: ps5vk renders its framebuffers in that mode, and the demo

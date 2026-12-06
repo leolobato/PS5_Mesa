@@ -912,8 +912,17 @@ radv_ps5_memory_free(struct radv_ps5_memory *memory)
 int
 radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint32_t marker_value)
 {
-   (void)words;
-   (void)count;
+   /* For host tests: RADV_PS5_MODEL_SUBMISSIONS names a file each AGC
+    * submission is appended to, as its word count, then its words. */
+   const char *const path = getenv("RADV_PS5_MODEL_SUBMISSIONS");
+   if (path && *path) {
+      FILE *const file = fopen(path, "ab");
+      if (file) {
+         fwrite(&count, sizeof(count), 1, file);
+         fwrite(words, sizeof(*words), count, file);
+         fclose(file);
+      }
+   }
    /* Nothing runs the words on a PC; the submission completes at once. */
    if (marker)
       *marker = marker_value;
