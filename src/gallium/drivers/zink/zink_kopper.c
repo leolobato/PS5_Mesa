@@ -717,10 +717,12 @@ zink_kopper_acquire_submit(struct zink_screen *screen, struct zink_resource *res
 {
    assert(res->obj->dt);
    struct kopper_displaytarget *cdt = res->obj->dt;
-   assert(res->obj->dt_idx != UINT32_MAX);
+   /* no image is acquired for this resource, so there is no acquire to wait
+    * for; indexing images with UINT32_MAX would read and write out of bounds */
+   if (res->obj->dt_idx == UINT32_MAX)
+      return VK_NULL_HANDLE;
    if (cdt->swapchain->images[res->obj->dt_idx].dt_has_data)
       return VK_NULL_HANDLE;
-   assert(res->obj->dt_idx != UINT32_MAX);
    if (cdt->swapchain->images[res->obj->dt_idx].acquired) {
       assert(!cdt->swapchain->images[res->obj->dt_idx].acquire);
       return VK_NULL_HANDLE;
