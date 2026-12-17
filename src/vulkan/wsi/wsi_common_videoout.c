@@ -46,19 +46,30 @@
  * to show, nor held by an application, the one flipped longest ago, and waits
  * for a flip or a vblank when none is.
  *
- * One swapchain presents at a time. A new one replaces it through
+ * One swapchain is on screen at a time. A new one replaces another through
  * oldSwapchain, or takes the display from one that has never presented: a
  * window that only made a context, as wined3d's hidden 10x10 window probing
  * OpenGL does, must not keep the screen from the window made after it. The
- * one it takes the display from is retired, as an oldSwapchain is. A
- * swapchain that has presented keeps the display while it presents: until
- * it is destroyed, replaced through oldSwapchain, or idle for
- * VIDEOOUT_CPU_IDLE_NS with no flip queued. An idle one gives the display to
- * the next swapchain made, as one that never presented does: a game that
- * presents once on a first swapchain and goes on with a second one, as Unity
- * does when it switches to fullscreen at its first start, must not leave the
- * screen to a swapchain nothing presents to anymore. It does so only when
- * two of the new one's buffers are free, since a retired swapchain keeps the
+ * one it takes the display from is retired, as an oldSwapchain is. So is one
+ * idle for VIDEOOUT_CPU_IDLE_NS with no flip queued: a game that presents
+ * once on a first swapchain and goes on with a second one, as Unity does
+ * when it switches to fullscreen at its first start, must not leave the
+ * screen to a swapchain nothing presents to anymore.
+ *
+ * A swapchain made while another one presents goes over it, as a window
+ * opened over the game's: the one below is covered, not retired. A game that
+ * plays a movie in a window of its own, as Media Foundation's video renderer
+ * does over a game that goes on presenting, shows the movie, and its own
+ * window again once the movie's swapchain is destroyed or has stopped
+ * presenting. The swapchains form a stack, the newest on top; a present
+ * flips only if no swapchain above its own is presenting (has a flip queued
+ * or flipped within VIDEOOUT_CPU_IDLE_NS), else its frame is dropped once
+ * done and the application goes on as if it had shown. A swapchain that
+ * replaces a covered one through oldSwapchain takes its place in the stack.
+ *
+ * A new swapchain takes its buffers from those of its size's set no
+ * swapchain holds, so it is made over or in place of a swapchain that
+ * presented only while two of them are free: a retired swapchain keeps the
  * image it holds until it is destroyed.
  */
 
@@ -118,6 +129,10 @@
  * display refreshes faster than 119.88 Hz, every 8.342 ms. */
 #define VIDEOOUT_HIGH_REFRESH_FLOOR_NS UINT64_C(7500000)
 #define VIDEOOUT_PERIOD_INTERVALS 6
+/* A swapchain with no flip queued and none for this long has stopped
+ * presenting: CPU frames show, a swapchain made next takes the display from
+ * it, and one it covers shows again. */
+#define VIDEOOUT_CPU_IDLE_NS UINT64_C(150000000)
 /* param.json's attribute3 bit for 120 Hz output. PS5_Vulkan R31/R92 declared it with 0x80000
  * (a 120 Hz mode that requires VRR), which turns the system's VRR off; retail titles with VRR
  * declare 0x40 with 0x40000. VideoOut itself grants mode 15 or refuses it. */
@@ -318,8 +333,10 @@ struct wsi_videoout_output {
       /* Presented, its flip waiting for the frame. */
       bool pending;
    } buffer[VIDEOOUT_SETS * VIDEOOUT_BUFFERS];
-   /* The swapchain presenting now; older ones are retired. */
+   /* The newest swapchain, on top of the stack of those not retired. */
    struct wsi_videoout_swapchain *current;
+   /* The swapchain that flipped last, NULL once it is destroyed. */
+   const struct wsi_videoout_swapchain *shown;
 
    /* The flip thread and its queue. */
    bool thread_started;
@@ -361,8 +378,10 @@ struct wsi_videoout_swapchain {
    VkExtent2D target;
    VkRect2D rect;
    bool retired;
-   /* It queued a present: the display is its until it is destroyed or
-    * replaced through oldSwapchain. */
+   /* The swapchain under it in the stack, which it covers while it presents;
+    * NULL at the bottom. */
+   struct wsi_videoout_swapchain *below;
+   /* It queued a present. */
    bool presented;
    /* Presents queued and not yet flipped. */
    uint32_t in_flight;
@@ -766,6 +785,30 @@ videoout_shown_argument_locked(void)
    return (int64_t)status[PS5_VIDEO_OUT_FLIP_STATUS_SHOWN_ARGUMENT];
 }
 
+/* Whether a swapchain that presented is still presenting: a present waits
+ * for its flip, or one left the flip queue within VIDEOOUT_CPU_IDLE_NS. */
+static bool
+videoout_swapchain_presenting_locked(const struct wsi_videoout_swapchain *chain)
+{
+   return chain->presented &&
+          (chain->in_flight > 0 || os_time_get_nano() - chain->flip_ns < VIDEOOUT_CPU_IDLE_NS);
+}
+
+/* Whether a swapchain above chain in the stack is presenting. A retired
+ * swapchain is in no stack, so a frame it queued before it was retired is
+ * dropped if any swapchain in the stack presents: its swapchain is out of
+ * date, and the one that replaced it shows its own frames. */
+static bool
+videoout_covered_locked(const struct wsi_videoout_swapchain *chain)
+{
+   for (const struct wsi_videoout_swapchain *above = videoout_output.current; above && above != chain;
+        above = above->below) {
+      if (videoout_swapchain_presenting_locked(above))
+         return true;
+   }
+   return false;
+}
+
 /* The flip thread: each present's flip once its frame is done, in order. */
 static int
 videoout_flip_thread(void *data)
@@ -783,16 +826,21 @@ videoout_flip_thread(void *data)
       wsi->WaitForFences(chain->base.device, 1, &present.fence, VK_TRUE, UINT64_MAX);
 
       mtx_lock(&out->lock);
-      const int64_t argument = out->flip_argument + 1;
-      const int result = sceVideoOutSubmitFlip(out->handle, (int32_t)present.buffer, PS5_VIDEO_OUT_FLIP_VSYNC,
-                                               argument);
-      if (result == 0) {
-         out->flip_argument = argument;
-         out->buffer[present.buffer].argument = argument;
-         out->swapchain_flip_ns = os_time_get_nano();
+      if (videoout_covered_locked(chain)) {
+         /* A swapchain above it presents: its frame is done and not shown. */
       } else {
-         fprintf(stderr, "wsi/videoout: sceVideoOutSubmitFlip(%u) failed: 0x%08x\n", present.buffer,
-                 (unsigned)result);
+         const int64_t argument = out->flip_argument + 1;
+         const int result = sceVideoOutSubmitFlip(out->handle, (int32_t)present.buffer,
+                                                  PS5_VIDEO_OUT_FLIP_VSYNC, argument);
+         if (result == 0) {
+            out->flip_argument = argument;
+            out->buffer[present.buffer].argument = argument;
+            out->swapchain_flip_ns = os_time_get_nano();
+            out->shown = chain;
+         } else {
+            fprintf(stderr, "wsi/videoout: sceVideoOutSubmitFlip(%u) failed: 0x%08x\n", present.buffer,
+                    (unsigned)result);
+         }
       }
       out->buffer[present.buffer].pending = false;
       out->queue_head = (out->queue_head + 1) % ARRAY_SIZE(out->queue);
@@ -808,7 +856,6 @@ videoout_flip_thread(void *data)
 
 /* Whether a CPU frame would show now: the display is open and no swapchain
  * has a flip queued or has flipped within VIDEOOUT_CPU_IDLE_NS. */
-#define VIDEOOUT_CPU_IDLE_NS UINT64_C(150000000)
 
 static bool
 videoout_cpu_idle_locked(void)
@@ -837,7 +884,8 @@ wsi_videoout_present_rect(VkRect2D *rect, VkExtent2D *frame)
 {
    call_once(&videoout_once, videoout_output_init_once);
    mtx_lock(&videoout_output.lock);
-   const struct wsi_videoout_swapchain *chain = videoout_output.current;
+   const struct wsi_videoout_swapchain *chain =
+      videoout_output.shown ? videoout_output.shown : videoout_output.current;
    if (chain) {
       *rect = chain->rect;
       *frame = chain->target;
@@ -1647,7 +1695,13 @@ videoout_swapchain_queue_present(struct wsi_swapchain *wsi_chain, uint32_t image
    chain->in_flight++;
    chain->presented = true;
    cnd_broadcast(&out->changed);
+   /* A covered swapchain's frames are dropped as soon as they are done: it
+    * waits for a vblank here, as FIFO would make it wait for its flip. */
+   const bool covered = videoout_covered_locked(chain);
+   const int handle = out->handle;
    mtx_unlock(&out->lock);
+   if (covered)
+      sceVideoOutWaitVblank(handle);
    return VK_SUCCESS;
 }
 
@@ -1655,6 +1709,18 @@ static VkResult
 videoout_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain, uint64_t present_id, uint64_t timeout)
 {
    return wsi_swapchain_wait_for_present_semaphore(wsi_chain, present_id, timeout);
+}
+
+/* Takes chain out of the stack, if it is in it: what it covered moves up. */
+static void
+videoout_unlink_locked(const struct wsi_videoout_swapchain *chain)
+{
+   for (struct wsi_videoout_swapchain **link = &videoout_output.current; *link; link = &(*link)->below) {
+      if (*link == chain) {
+         *link = chain->below;
+         return;
+      }
+   }
 }
 
 static VkResult
@@ -1670,8 +1736,9 @@ videoout_swapchain_destroy(struct wsi_swapchain *wsi_chain, const VkAllocationCa
    for (uint32_t i = 0; i < chain->base.image_count; i++)
       if (chain->images[i].acquired)
          out->buffer[chain->first + i].held = false;
-   if (out->current == chain)
-      out->current = NULL;
+   videoout_unlink_locked(chain);
+   if (out->shown == chain)
+      out->shown = NULL;
    cnd_broadcast(&out->changed);
    mtx_unlock(&out->lock);
 
@@ -1703,18 +1770,32 @@ videoout_unheld_locked(uint32_t first, uint32_t count)
    return unheld;
 }
 
-/* Whether a new swapchain replacing old, with buffers first to first + count
- * - 1, may take the display: nothing has it, old has it, or what has it never
- * presented, or has stopped presenting while the new one has two buffers no
- * swapchain holds, one to show and one to draw. A retired swapchain holds the
- * image it acquired until it is destroyed: with too few left, the new one
- * would wait for a buffer for good. */
+/* Whether a new swapchain replacing old (or nothing), with buffers first to
+ * first + count - 1, may be made: no swapchain other than old in the stack
+ * has presented, or the new one has two buffers no swapchain holds, one to
+ * show and one to draw. Otherwise it goes on top of, or in place of, one
+ * that presented, or over one that is covered and still holds images. A
+ * retired swapchain holds the image it acquired until it is destroyed, and a
+ * covered one the images it acquired: with too few left, the new one would
+ * wait for a buffer for good. */
 static bool
 videoout_display_free_locked(const struct wsi_videoout_swapchain *old, uint32_t first, uint32_t count)
 {
-   const struct wsi_videoout_swapchain *current = videoout_output.current;
-   return !current || current == old || !current->presented ||
-          (videoout_swapchain_idle_locked(current) && videoout_unheld_locked(first, count) >= 2);
+   for (const struct wsi_videoout_swapchain *c = videoout_output.current; c; c = c->below) {
+      if (c != old && c->presented)
+         return videoout_unheld_locked(first, count) >= 2;
+   }
+   return true;
+}
+
+/* Whether chain is in the stack: on top, or covered. */
+static bool
+videoout_stacked_locked(const struct wsi_videoout_swapchain *chain)
+{
+   for (const struct wsi_videoout_swapchain *c = videoout_output.current; c; c = c->below)
+      if (c == chain)
+         return true;
+   return false;
 }
 
 static VkResult
@@ -1817,15 +1898,35 @@ videoout_surface_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device
       vk_free(pAllocator, chain);
       return VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
    }
-   if (out->current) {
-      if (out->current != old && !out->current->presented)
+   struct wsi_videoout_swapchain *top = out->current;
+   if (old && old != top && !old->retired && videoout_stacked_locked(old)) {
+      /* It replaces a covered swapchain, and takes its place under the top. */
+      struct wsi_videoout_swapchain **link = &out->current;
+      while (*link != old)
+         link = &(*link)->below;
+      chain->below = old->below;
+      *link = chain;
+      old->retired = true;
+   } else if (!top) {
+      out->current = chain;
+   } else if (top == old || !top->presented || videoout_swapchain_idle_locked(top)) {
+      /* It replaces the top, which is retired, and covers what that covered. */
+      if (top != old && !top->presented)
          fprintf(stderr, "wsi/videoout: a swapchain that never presented gives the display to a new one\n");
-      else if (out->current != old)
+      else if (top != old)
          fprintf(stderr, "wsi/videoout: a swapchain idle for %" PRIu64 " ms gives the display to a new one\n",
-                 (os_time_get_nano() - out->current->flip_ns) / UINT64_C(1000000));
-      out->current->retired = true;
+                 (os_time_get_nano() - top->flip_ns) / UINT64_C(1000000));
+      top->retired = true;
+      chain->below = top->below;
+      out->current = chain;
+   } else {
+      /* The top presents: the new one goes over it, and it goes on
+       * presenting underneath, shown again once the new one stops. */
+      fprintf(stderr, "wsi/videoout: a %ux%u swapchain goes over a presenting %ux%u one\n", extent.width,
+              extent.height, top->base.image_info.create.extent.width, top->base.image_info.create.extent.height);
+      chain->below = top;
+      out->current = chain;
    }
-   out->current = chain;
    mtx_unlock(&out->lock);
 
    *swapchain_out = &chain->base;
