@@ -949,11 +949,12 @@ radv_ps5_describe_gpu(struct radeon_info *info, bool compiler_compat_mode)
    info->has_timeline_syncobj = true;
    info->kernel_has_modifiers = false;
    /* Sparse resources are ranges of the device-memory region whose pages the
-    * winsys maps to buffers as they are bound, and to a shared zero block
-    * while they are not (radv_ps5_vrange_*). No exported function sets the
-    * page table's PRT bits, so an unbound page is not known to read zero or
-    * to report itself non-resident; and a bind is a mapping change made at
-    * once, after the submission's waits. */
+    * winsys maps to buffers as they are bound. While they are not, they map
+    * a shared zero block, or nothing in a 2 MiB piece with no page bound
+    * once there are very many (radv_ps5_pieces_init). No exported function
+    * sets the page table's PRT bits, so an unbound page is not known to read
+    * zero or to report itself non-resident; and a bind is a mapping change
+    * made at once, after the submission's waits. */
    info->has_sparse = true;
    /* A compute and transfer queue family, as upstream offers on this family
     * of GPUs, whose queues submit to the graphics ring through the same

@@ -48,6 +48,12 @@ struct radv_ps5_memory {
    uint32_t granule;
    uint32_t granules;
    bool window_replay;
+   /* A sparse range: what each of its 2 MiB pieces holds
+    * (radv_ps5_pieces_init). NULL if every page of it stays mapped. */
+   struct radv_ps5_pieces *pieces;
+   /* Set by an allocation that failed: there was memory and an address for it,
+    * and the kernel refused to map it there. */
+   bool map_refused;
 };
 
 /* Initialises AGC once per process. It has to run from the title's own
@@ -79,15 +85,30 @@ bool radv_ps5_memory_grant_gpu(void *address, uint64_t bytes);
 
 /* Sparse resources: a range reserved in the device-memory region, or in the
  * window for one the shaders reach through a 32-bit pointer (a descriptor
- * buffer), unbound (the shared zero block) until pieces of a buffer's memory
- * are bound into it. Addresses, sizes and offsets are whole pages. */
+ * buffer), unbound until pieces of a buffer's memory are bound into it.
+ * Offsets and sizes are whole pages. */
 /* Placed for capture and replay as radv_ps5_memory_alloc_replayable places
  * buffers when replayable or replay_va is set. */
 bool radv_ps5_vrange_reserve(uint64_t bytes, bool window32, bool replayable, uint64_t replay_va,
                              struct radv_ps5_memory *out);
 void radv_ps5_vrange_release(struct radv_ps5_memory *range);
-bool radv_ps5_vrange_bind(void *at, uint64_t bytes, const struct radv_ps5_memory *memory, uint64_t offset);
-bool radv_ps5_vrange_unbind(void *at, uint64_t bytes);
+/* Binds bytes of memory, from memory_offset on, at offset in the range; a NULL
+ * memory unbinds them. */
+bool radv_ps5_vrange_bind(struct radv_ps5_memory *range, uint64_t offset, uint64_t bytes,
+                          const struct radv_ps5_memory *memory, uint64_t memory_offset);
+/* Counts the page tables of a buffer outside the window as it comes (1) and
+ * goes (-1). */
+void radv_ps5_vrange_count_memory(const struct radv_ps5_memory *memory, int direction);
+/* Whether pieces with nothing bound have to stop keeping a page table. The
+ * caller then calls radv_ps5_vrange_sweep with no GPU work running that could
+ * read them. */
+bool radv_ps5_vrange_sweep_due(void);
+void radv_ps5_vrange_sweep(void);
+/* The GPU stopped before a sweep could run: nothing waits for it again. */
+void radv_ps5_vrange_sweep_cancel(void);
+/* After a mapping was refused (map_refused): makes a sweep due unless there
+ * was one, and says whether trying again can help. */
+bool radv_ps5_vrange_run_short(void);
 uint64_t radv_ps5_vrange_space_bytes(void);
 
 /* The direct-memory pool, which the CPU draws on too, and what it has left. */

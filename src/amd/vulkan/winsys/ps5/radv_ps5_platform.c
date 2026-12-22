@@ -15,8 +15,10 @@
 #include <time.h>
 
 #include "c11/threads.h"
+#include "util/list.h"
 #include "util/macros.h"
 #include "util/simple_mtx.h"
+#include "util/u_atomic.h"
 #include "util/u_math.h"
 
 #if defined(__PROSPERO__)
@@ -191,6 +193,32 @@ radv_ps5_window_contains(uint64_t address, uint64_t bytes)
           address - RADV_PS5_WINDOW_BASE <= RADV_PS5_WINDOW_BYTES - bytes;
 }
 
+/* A 2 MiB piece of a sparse range: one bit for each page bound, and whether
+ * anything is mapped in it. */
+struct radv_ps5_piece {
+   uint64_t bound[RADV_PS5_LARGE_BYTES / RADV_PS5_PAGE_BYTES / 64];
+   bool mapped;
+};
+
+struct radv_ps5_pieces {
+   struct list_head link;
+   uint8_t *cpu;
+   uint32_t count;
+   struct radv_ps5_piece piece[];
+};
+
+/* Tracks the pieces of a range whose addresses are the caller's, and maps or
+ * reserves them. */
+static struct radv_ps5_pieces *radv_ps5_pieces_init(uint8_t *cpu, uint32_t count);
+static void radv_ps5_pieces_finish(struct radv_ps5_pieces *pieces);
+
+/* What a platform does to pages of a sparse range: map memory there, map the
+ * placeholder an unbound page reads, or leave them reserved with nothing
+ * mapped. */
+static bool radv_ps5_vrange_map(uint8_t *at, uint64_t bytes, const struct radv_ps5_memory *memory, uint64_t offset);
+static bool radv_ps5_vrange_fill(uint8_t *at, uint64_t bytes);
+static bool radv_ps5_vrange_idle(uint8_t *at, uint64_t bytes);
+
 #if defined(__PROSPERO__)
 
 /* ------------------------------------------------------------------ console */
@@ -332,6 +360,7 @@ radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32, struct 
          sceKernelMunmap(address, bytes);
       radv_ps5_granules_give(&radv_ps5_region, granule, granules);
       sceKernelReleaseDirectMemory(physical, bytes);
+      out->map_refused = result != 0;
       return false;
    }
 
@@ -383,6 +412,7 @@ radv_ps5_memory_alloc_window_replay(uint64_t bytes, uint64_t alignment, uint64_t
    if (!radv_ps5_map_fixed(at, span, physical)) {
       sceKernelReleaseDirectMemory(physical, span);
       radv_ps5_granules_give(&radv_ps5_window_replay, granule, granules);
+      out->map_refused = true;
       return false;
    }
    *out = (struct radv_ps5_memory){
@@ -463,6 +493,7 @@ radv_ps5_memory_alloc_replayable(uint64_t bytes, uint64_t alignment, bool window
          sceKernelMunmap(address, bytes);
       radv_ps5_granules_give(&radv_ps5_region, granule, granules);
       sceKernelReleaseDirectMemory(physical, bytes);
+      out->map_refused = result != 0;
       return false;
    }
 
@@ -478,11 +509,13 @@ radv_ps5_memory_alloc_replayable(uint64_t bytes, uint64_t alignment, bool window
 
 /* ------------------------------------------------------------ sparse ranges */
 
-/* A sparse resource is a range of the device-memory region. A bound piece is
- * a buffer's direct memory mapped there at a fixed address; an unbound piece
- * is the shared zero block, so an access to it neither faults nor reaches any
- * buffer. What such a read returns is whatever was written there before,
- * which Vulkan allows without residencyNonResidentStrict. */
+/* A sparse resource is a range of the device-memory region. A bound page is
+ * a buffer's direct memory mapped there at a fixed address. An unbound page
+ * in a 2 MiB piece with something bound is the shared zero block, so an
+ * access to it neither faults nor reaches any buffer. What such a read
+ * returns is whatever was written there before, which Vulkan allows without
+ * residencyNonResidentStrict. A piece with nothing bound is the zero block
+ * too, or only reserved (radv_ps5_pieces_init). */
 static simple_mtx_t radv_ps5_zero_lock = SIMPLE_MTX_INITIALIZER;
 static int64_t radv_ps5_zero_physical = -1;
 
@@ -520,28 +553,35 @@ radv_ps5_map_fixed(uint8_t *at, uint64_t bytes, int64_t physical)
           address == at;
 }
 
-bool
-radv_ps5_vrange_unbind(void *at, uint64_t bytes)
+static bool
+radv_ps5_vrange_fill(uint8_t *at, uint64_t bytes)
 {
    const int64_t zero = radv_ps5_zero_block();
-   if (zero < 0 || (uintptr_t)at % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES)
+   if (zero < 0)
       return false;
    for (uint64_t done = 0; done < bytes;) {
       const uint64_t piece = MIN2(bytes - done, RADV_PS5_LARGE_BYTES);
-      if (!radv_ps5_map_fixed((uint8_t *)at + done, piece, zero))
+      if (!radv_ps5_map_fixed(at + done, piece, zero))
          return false;
       done += piece;
    }
    return true;
 }
 
-bool
-radv_ps5_vrange_bind(void *at, uint64_t bytes, const struct radv_ps5_memory *memory, uint64_t offset)
+static bool
+radv_ps5_vrange_map(uint8_t *at, uint64_t bytes, const struct radv_ps5_memory *memory, uint64_t offset)
 {
-   if (memory->physical < 0 || offset > memory->bytes || bytes > memory->bytes - offset ||
-       (uintptr_t)at % RADV_PS5_PAGE_BYTES || offset % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES)
-      return false;
-   return radv_ps5_map_fixed(at, bytes, memory->physical + (int64_t)offset);
+   return memory->physical >= 0 && radv_ps5_map_fixed(at, bytes, memory->physical + (int64_t)offset);
+}
+
+/* Replaces what the pages held in one call, so nothing else can take their
+ * addresses in between. */
+static bool
+radv_ps5_vrange_idle(uint8_t *at, uint64_t bytes)
+{
+   void *address = at;
+   return sceKernelReserveVirtualRange(&address, bytes, PS5_KERNEL_MAP_FIXED, RADV_PS5_PAGE_BYTES) == 0 &&
+          address == at;
 }
 
 /* A range in the window: a reservation where the kernel puts one it is given
@@ -556,9 +596,13 @@ radv_ps5_vrange_reserve_window(uint64_t bytes, uint64_t replay_va, struct radv_p
    void *at = (void *)(uintptr_t)replay_va;
    if (sceKernelReserveVirtualRange(&at, span, 0, RADV_PS5_LARGE_BYTES) != 0)
       return false;
-   if ((replay_va && at != (void *)(uintptr_t)replay_va) || !radv_ps5_window_contains((uint64_t)(uintptr_t)at, span) ||
-       !radv_ps5_vrange_unbind(at, span)) {
+   if ((replay_va && at != (void *)(uintptr_t)replay_va) || !radv_ps5_window_contains((uint64_t)(uintptr_t)at, span)) {
       sceKernelMunmap(at, span);
+      return false;
+   }
+   if (!radv_ps5_vrange_fill(at, span)) {
+      sceKernelMunmap(at, span);
+      out->map_refused = true;
       return false;
    }
    *out = (struct radv_ps5_memory){.cpu = at, .bytes = span, .physical = -1};
@@ -590,12 +634,20 @@ radv_ps5_vrange_reserve(uint64_t bytes, bool window32, bool replayable, uint64_t
    }
    uint8_t *const va = (uint8_t *)(uintptr_t)(RADV_PS5_REGION_BASE + (uint64_t)granule * RADV_PS5_LARGE_BYTES);
    const uint64_t span = (uint64_t)granules * RADV_PS5_LARGE_BYTES;
-   if (!radv_ps5_vrange_unbind(va, span)) {
+   struct radv_ps5_pieces *const pieces = radv_ps5_pieces_init(va, granules);
+   if (!pieces) {
       sceKernelMunmap(va, span);
       radv_ps5_granules_give(&radv_ps5_region, granule, granules);
       return false;
    }
-   *out = (struct radv_ps5_memory){.cpu = va, .bytes = span, .physical = -1, .granule = granule, .granules = granules};
+   *out = (struct radv_ps5_memory){
+      .cpu = va,
+      .bytes = span,
+      .physical = -1,
+      .granule = granule,
+      .granules = granules,
+      .pieces = pieces,
+   };
    return true;
 }
 
@@ -604,6 +656,7 @@ radv_ps5_vrange_release(struct radv_ps5_memory *range)
 {
    if (!range->cpu)
       return;
+   radv_ps5_pieces_finish(range->pieces);
    sceKernelMunmap(range->cpu, range->bytes);
    radv_ps5_granules_give(&radv_ps5_region, range->granule, range->granules);
    *range = (struct radv_ps5_memory){.physical = -1};
@@ -766,8 +819,49 @@ radv_ps5_memory_available_bytes(void)
    return radv_ps5_memory_pool_bytes();
 }
 
-bool
-radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out)
+static void radv_ps5_model_free(struct radv_ps5_memory *memory);
+
+/* The model counts the console's page tables: one for each 2 MiB of address
+ * space with anything mapped, and no more of them than a title gets. */
+#define RADV_PS5_MODEL_PAGE_TABLES 16380u
+static simple_mtx_t radv_ps5_model_lock = SIMPLE_MTX_INITIALIZER;
+static uint32_t radv_ps5_model_tables;
+
+/* Called with the lock held. For host tests: RADV_PS5_MODEL_OTHER_TABLES is
+ * how many the rest of the process holds. */
+static uint32_t
+radv_ps5_model_tables_left(void)
+{
+   static uint32_t limit;
+   if (!limit) {
+      const char *const others = getenv("RADV_PS5_MODEL_OTHER_TABLES");
+      limit = RADV_PS5_MODEL_PAGE_TABLES - (others ? MIN2(atoi(others), 16000) : 0);
+   }
+   return limit - radv_ps5_model_tables;
+}
+
+static bool
+radv_ps5_model_take(uint64_t bytes)
+{
+   const uint32_t tables = (uint32_t)DIV_ROUND_UP(bytes, RADV_PS5_LARGE_BYTES);
+   simple_mtx_lock(&radv_ps5_model_lock);
+   const bool done = tables <= radv_ps5_model_tables_left();
+   if (done)
+      radv_ps5_model_tables += tables;
+   simple_mtx_unlock(&radv_ps5_model_lock);
+   return done;
+}
+
+static void
+radv_ps5_model_give(uint64_t bytes)
+{
+   simple_mtx_lock(&radv_ps5_model_lock);
+   radv_ps5_model_tables -= (uint32_t)DIV_ROUND_UP(bytes, RADV_PS5_LARGE_BYTES);
+   simple_mtx_unlock(&radv_ps5_model_lock);
+}
+
+static bool
+radv_ps5_model_alloc(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out)
 {
    *out = (struct radv_ps5_memory){.physical = -1};
    bytes = align64(MAX2(bytes, 1), RADV_PS5_PAGE_BYTES);
@@ -802,12 +896,12 @@ radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32, struct 
    return true;
 }
 
-bool
-radv_ps5_memory_alloc_replayable(uint64_t bytes, uint64_t alignment, bool window32, uint64_t replay_va,
-                                 struct radv_ps5_memory *out)
+static bool
+radv_ps5_model_alloc_replayable(uint64_t bytes, uint64_t alignment, bool window32, uint64_t replay_va,
+                                struct radv_ps5_memory *out)
 {
    if (!replay_va)
-      return radv_ps5_memory_alloc(bytes, alignment, window32, out);
+      return radv_ps5_model_alloc(bytes, alignment, window32, out);
    *out = (struct radv_ps5_memory){.physical = -1};
    bytes = align64(MAX2(bytes, 1), RADV_PS5_PAGE_BYTES);
    if (window32) {
@@ -840,6 +934,26 @@ radv_ps5_memory_alloc_replayable(uint64_t bytes, uint64_t alignment, bool window
    return true;
 }
 
+/* Memory outside the window starts a 2 MiB piece of its own on the console. */
+bool
+radv_ps5_memory_alloc_replayable(uint64_t bytes, uint64_t alignment, bool window32, uint64_t replay_va,
+                                 struct radv_ps5_memory *out)
+{
+   if (!radv_ps5_model_alloc_replayable(bytes, alignment, window32, replay_va, out))
+      return false;
+   if (window32 || radv_ps5_model_take(out->bytes))
+      return true;
+   munmap(out->cpu, out->bytes);
+   *out = (struct radv_ps5_memory){.physical = -1, .map_refused = true};
+   return false;
+}
+
+bool
+radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out)
+{
+   return radv_ps5_memory_alloc_replayable(bytes, alignment, window32, 0, out);
+}
+
 /* The model places every window buffer itself (radv_ps5_window). */
 bool
 radv_ps5_window_replayable(void)
@@ -856,36 +970,89 @@ radv_ps5_memory_grant_gpu(void *address, uint64_t bytes)
    return true;
 }
 
-/* Sparse ranges in the model: plain memory, which binds leave alone (the
- * model runs no GPU work to read through them). */
-bool
-radv_ps5_vrange_reserve(uint64_t bytes, bool window32, bool replayable, uint64_t replay_va,
-                        struct radv_ps5_memory *out)
+/* Sparse ranges in the model: plain memory, whose contents binds leave alone
+ * (the model runs no GPU work to read through them). Pages with nothing
+ * mapped on the console are inaccessible here, and take no page table. */
+static uint64_t radv_ps5_model_mapped[RADV_PS5_GPU_ADDRESS_LIMIT / RADV_PS5_LARGE_BYTES / 64];
+
+/* Marks the pieces the bytes lie in as mapped or not; false if that takes
+ * more page tables than there are. */
+static bool
+radv_ps5_model_mark(const uint8_t *at, uint64_t bytes, bool mapped)
 {
-   const uint64_t span = align64(MAX2(bytes, 1), RADV_PS5_LARGE_BYTES);
-   return replayable ? radv_ps5_memory_alloc_replayable(span, RADV_PS5_LARGE_BYTES, window32, replay_va, out)
-                     : radv_ps5_memory_alloc(span, RADV_PS5_LARGE_BYTES, window32, out);
+   const uint64_t first = (uint64_t)(uintptr_t)at / RADV_PS5_LARGE_BYTES;
+   const uint64_t last = ((uint64_t)(uintptr_t)at + bytes - 1) / RADV_PS5_LARGE_BYTES;
+   bool done = true;
+   simple_mtx_lock(&radv_ps5_model_lock);
+   for (uint64_t i = first; i <= last && done; i++) {
+      uint64_t *const word = &radv_ps5_model_mapped[i / 64];
+      const uint64_t bit = UINT64_C(1) << (i % 64);
+      if (!(*word & bit) == !mapped)
+         continue;
+      if (mapped && radv_ps5_model_tables_left() == 0) {
+         done = false;
+         break;
+      }
+      *word ^= bit;
+      radv_ps5_model_tables += mapped ? 1 : -1;
+   }
+   simple_mtx_unlock(&radv_ps5_model_lock);
+   return done;
+}
+
+static bool
+radv_ps5_vrange_fill(uint8_t *at, uint64_t bytes)
+{
+   if (mprotect(at, bytes, PROT_READ | PROT_WRITE) != 0)
+      return false;
+   if (radv_ps5_model_mark(at, bytes, true))
+      return true;
+   mprotect(at, bytes, PROT_NONE);
+   return false;
+}
+
+static bool
+radv_ps5_vrange_map(uint8_t *at, uint64_t bytes, const struct radv_ps5_memory *memory, uint64_t offset)
+{
+   (void)memory;
+   (void)offset;
+   return radv_ps5_vrange_fill(at, bytes);
+}
+
+/* Whole pieces, as radv_ps5_vrange_bind leaves them. */
+static bool
+radv_ps5_vrange_idle(uint8_t *at, uint64_t bytes)
+{
+   return mprotect(at, bytes, PROT_NONE) == 0 && radv_ps5_model_mark(at, bytes, false);
 }
 
 void
 radv_ps5_vrange_release(struct radv_ps5_memory *range)
 {
-   radv_ps5_memory_free(range);
+   if (!range->cpu)
+      return;
+   radv_ps5_pieces_finish(range->pieces);
+   radv_ps5_model_mark(range->cpu, range->bytes, false);
+   radv_ps5_model_free(range);
 }
 
 bool
-radv_ps5_vrange_bind(void *at, uint64_t bytes, const struct radv_ps5_memory *memory, uint64_t offset)
+radv_ps5_vrange_reserve(uint64_t bytes, bool window32, bool replayable, uint64_t replay_va,
+                        struct radv_ps5_memory *out)
 {
-   (void)at;
-   return offset <= memory->bytes && bytes <= memory->bytes - offset;
-}
-
-bool
-radv_ps5_vrange_unbind(void *at, uint64_t bytes)
-{
-   (void)at;
-   (void)bytes;
-   return true;
+   const uint64_t span = align64(MAX2(bytes, 1), RADV_PS5_LARGE_BYTES);
+   /* As the console places a captured range, and within what the model counts. */
+   if (replay_va && (replay_va % RADV_PS5_LARGE_BYTES || replay_va > RADV_PS5_GPU_ADDRESS_LIMIT - span))
+      return false;
+   if (!radv_ps5_model_alloc_replayable(span, RADV_PS5_LARGE_BYTES, window32, replayable ? replay_va : 0, out))
+      return false;
+   if (!window32)
+      out->pieces = radv_ps5_pieces_init(out->cpu, (uint32_t)(span / RADV_PS5_LARGE_BYTES));
+   if (window32 ? radv_ps5_vrange_fill(out->cpu, span) : out->pieces != NULL)
+      return true;
+   radv_ps5_vrange_release(out);
+   out->map_refused = true;
+   return false;
 }
 
 uint64_t
@@ -896,6 +1063,14 @@ radv_ps5_vrange_space_bytes(void)
 
 void
 radv_ps5_memory_free(struct radv_ps5_memory *memory)
+{
+   if (memory->cpu && !radv_ps5_window_contains((uint64_t)(uintptr_t)memory->cpu, memory->bytes))
+      radv_ps5_model_give(memory->bytes);
+   radv_ps5_model_free(memory);
+}
+
+static void
+radv_ps5_model_free(struct radv_ps5_memory *memory)
 {
    if (!memory->cpu)
       return;
@@ -963,6 +1138,228 @@ radv_ps5_memory_unmap_at(void *address, uint64_t bytes, bool reserve)
 }
 
 #endif
+
+static bool
+radv_ps5_piece_idle(const struct radv_ps5_piece *piece)
+{
+   for (uint32_t i = 0; i < ARRAY_SIZE(piece->bound); i++) {
+      if (piece->bound[i])
+         return false;
+   }
+   return true;
+}
+
+/* A title gets about 16,380 page tables, each for 2 MiB of its address space
+ * with anything mapped in it, whatever is mapped and however little; past
+ * that every mapping in the process is refused, with memory still free.
+ * vkd3d-proton makes every sparse buffer 2 MiB at least, since address space
+ * costs nothing elsewhere, and a Direct3D 12 game can keep over thirteen
+ * thousand of them with memory bound in fewer than half.
+ *
+ * While the driver's memory and its sparse ranges need no more than this many
+ * tables, pieces with nothing bound map the zero block, so an access to them
+ * is harmless. The rest of the tables are left to everything else in the
+ * process, which the driver cannot count: 3,900 to 4,950 in the game above.
+ * From then on, or once a mapping is refused, such pieces are only reserved,
+ * the ones there are included (radv_ps5_vrange_sweep), which takes no table:
+ * a piece takes one when its first page is bound and gives it back with its
+ * last. An access to a reserved piece can fault, so this is for games that
+ * would run out otherwise. The window's buffers and ranges are few: they are
+ * not counted, and its ranges always stay mapped. */
+#define RADV_PS5_DRIVER_TABLES 10240u
+static simple_mtx_t radv_ps5_pieces_lock = SIMPLE_MTX_INITIALIZER;
+static struct list_head radv_ps5_pieces_live = {&radv_ps5_pieces_live, &radv_ps5_pieces_live};
+static uint32_t radv_ps5_pieces_mapped;
+static uint32_t radv_ps5_memory_tables;
+static bool radv_ps5_pieces_scarce;
+static bool radv_ps5_pieces_sweep_due;
+
+/* The rest are called with the lock held. */
+static bool
+radv_ps5_piece_fill(struct radv_ps5_pieces *pieces, uint32_t i)
+{
+   struct radv_ps5_piece *const piece = &pieces->piece[i];
+   if (!radv_ps5_vrange_fill(pieces->cpu + i * RADV_PS5_LARGE_BYTES, RADV_PS5_LARGE_BYTES))
+      return false;
+   radv_ps5_pieces_mapped += !piece->mapped;
+   piece->mapped = true;
+   return true;
+}
+
+static bool
+radv_ps5_piece_reserve(struct radv_ps5_pieces *pieces, uint32_t i)
+{
+   struct radv_ps5_piece *const piece = &pieces->piece[i];
+   if (!radv_ps5_vrange_idle(pieces->cpu + i * RADV_PS5_LARGE_BYTES, RADV_PS5_LARGE_BYTES))
+      return false;
+   radv_ps5_pieces_mapped -= piece->mapped;
+   piece->mapped = false;
+   return true;
+}
+
+static void
+radv_ps5_pieces_turn_scarce(void)
+{
+   if (radv_ps5_pieces_scarce)
+      return;
+   radv_ps5_pieces_scarce = true;
+   radv_ps5_pieces_sweep_due = true;
+}
+
+static void
+radv_ps5_pieces_drop(struct radv_ps5_pieces *pieces)
+{
+   list_del(&pieces->link);
+   for (uint32_t i = 0; i < pieces->count; i++)
+      radv_ps5_pieces_mapped -= pieces->piece[i].mapped;
+}
+
+static struct radv_ps5_pieces *
+radv_ps5_pieces_init(uint8_t *cpu, uint32_t count)
+{
+   struct radv_ps5_pieces *const pieces = calloc(1, sizeof(*pieces) + count * sizeof(pieces->piece[0]));
+   if (!pieces)
+      return NULL;
+   pieces->cpu = cpu;
+   pieces->count = count;
+
+   simple_mtx_lock(&radv_ps5_pieces_lock);
+   bool filled = !radv_ps5_pieces_scarce &&
+                 (uint64_t)radv_ps5_memory_tables + radv_ps5_pieces_mapped + count <= RADV_PS5_DRIVER_TABLES;
+   list_addtail(&pieces->link, &radv_ps5_pieces_live);
+   for (uint32_t i = 0; i < count && filled; i++)
+      filled = radv_ps5_piece_fill(pieces, i);
+   bool done = filled;
+   if (!filled) {
+      /* Over what filled pieces may take, or refused one of them. */
+      done = radv_ps5_vrange_idle(cpu, count * RADV_PS5_LARGE_BYTES);
+      if (done) {
+         for (uint32_t i = 0; i < count; i++) {
+            radv_ps5_pieces_mapped -= pieces->piece[i].mapped;
+            pieces->piece[i].mapped = false;
+         }
+         radv_ps5_pieces_turn_scarce();
+      } else {
+         radv_ps5_pieces_drop(pieces);
+      }
+   }
+   simple_mtx_unlock(&radv_ps5_pieces_lock);
+   if (!done) {
+      free(pieces);
+      return NULL;
+   }
+   return pieces;
+}
+
+void
+radv_ps5_vrange_count_memory(const struct radv_ps5_memory *memory, int direction)
+{
+   const uint32_t tables = (uint32_t)DIV_ROUND_UP(memory->bytes, RADV_PS5_LARGE_BYTES);
+   simple_mtx_lock(&radv_ps5_pieces_lock);
+   radv_ps5_memory_tables += direction > 0 ? tables : -tables;
+   if (direction > 0 && !list_is_empty(&radv_ps5_pieces_live) &&
+       (uint64_t)radv_ps5_memory_tables + radv_ps5_pieces_mapped > RADV_PS5_DRIVER_TABLES)
+      radv_ps5_pieces_turn_scarce();
+   simple_mtx_unlock(&radv_ps5_pieces_lock);
+}
+
+bool
+radv_ps5_vrange_run_short(void)
+{
+   simple_mtx_lock(&radv_ps5_pieces_lock);
+   const bool helps = !list_is_empty(&radv_ps5_pieces_live);
+   if (helps)
+      radv_ps5_pieces_turn_scarce();
+   simple_mtx_unlock(&radv_ps5_pieces_lock);
+   return helps;
+}
+
+bool
+radv_ps5_vrange_sweep_due(void)
+{
+   return p_atomic_read(&radv_ps5_pieces_sweep_due);
+}
+
+void
+radv_ps5_vrange_sweep(void)
+{
+   simple_mtx_lock(&radv_ps5_pieces_lock);
+   list_for_each_entry (struct radv_ps5_pieces, pieces, &radv_ps5_pieces_live, link) {
+      for (uint32_t i = 0; i < pieces->count; i++) {
+         /* One that cannot be reserved keeps the zero block. */
+         if (pieces->piece[i].mapped && radv_ps5_piece_idle(&pieces->piece[i]))
+            radv_ps5_piece_reserve(pieces, i);
+      }
+   }
+   p_atomic_set(&radv_ps5_pieces_sweep_due, false);
+   simple_mtx_unlock(&radv_ps5_pieces_lock);
+}
+
+void
+radv_ps5_vrange_sweep_cancel(void)
+{
+   p_atomic_set(&radv_ps5_pieces_sweep_due, false);
+}
+
+static void
+radv_ps5_pieces_finish(struct radv_ps5_pieces *pieces)
+{
+   if (!pieces)
+      return;
+   simple_mtx_lock(&radv_ps5_pieces_lock);
+   radv_ps5_pieces_drop(pieces);
+   simple_mtx_unlock(&radv_ps5_pieces_lock);
+   free(pieces);
+}
+
+bool
+radv_ps5_vrange_bind(struct radv_ps5_memory *range, uint64_t offset, uint64_t bytes,
+                     const struct radv_ps5_memory *memory, uint64_t memory_offset)
+{
+   if (offset % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES || offset > range->bytes ||
+       bytes > range->bytes - offset)
+      return false;
+   if (memory && (memory_offset % RADV_PS5_PAGE_BYTES || memory_offset > memory->bytes ||
+                  bytes > memory->bytes - memory_offset))
+      return false;
+   if (bytes == 0)
+      return true;
+   if (!range->pieces)
+      return memory ? radv_ps5_vrange_map(range->cpu + offset, bytes, memory, memory_offset)
+                    : radv_ps5_vrange_fill(range->cpu + offset, bytes);
+
+   bool done = true;
+   simple_mtx_lock(&radv_ps5_pieces_lock);
+   for (uint64_t at = offset; at < offset + bytes && done;) {
+      const uint32_t i = (uint32_t)(at / RADV_PS5_LARGE_BYTES);
+      const uint64_t within = at % RADV_PS5_LARGE_BYTES;
+      const uint64_t span = MIN2(offset + bytes - at, RADV_PS5_LARGE_BYTES - within);
+      struct radv_ps5_piece *const piece = &range->pieces->piece[i];
+      struct radv_ps5_piece left = *piece;
+      for (uint64_t page = within / RADV_PS5_PAGE_BYTES; page < (within + span) / RADV_PS5_PAGE_BYTES; page++) {
+         if (memory)
+            left.bound[page / 64] |= UINT64_C(1) << (page % 64);
+         else
+            left.bound[page / 64] &= ~(UINT64_C(1) << (page % 64));
+      }
+
+      if (memory) {
+         /* The rest of a reserved piece reads the zero block from here on. */
+         done = (piece->mapped || radv_ps5_piece_fill(range->pieces, i)) &&
+                radv_ps5_vrange_map(range->cpu + at, span, memory, memory_offset + (at - offset));
+         if (!done && piece->mapped && radv_ps5_pieces_scarce && radv_ps5_piece_idle(piece))
+            radv_ps5_piece_reserve(range->pieces, i);
+      } else if (piece->mapped) {
+         done = (radv_ps5_pieces_scarce && radv_ps5_piece_idle(&left) && radv_ps5_piece_reserve(range->pieces, i)) ||
+                radv_ps5_vrange_fill(range->cpu + at, span);
+      }
+      if (done)
+         memcpy(piece->bound, left.bound, sizeof(piece->bound));
+      at += span;
+   }
+   simple_mtx_unlock(&radv_ps5_pieces_lock);
+   return done;
+}
 
 bool
 radv_ps5_platform_init(void)

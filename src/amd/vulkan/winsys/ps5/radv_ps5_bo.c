@@ -26,6 +26,32 @@ uint64_t radv_ps5_allocated_bytes;
  * never 0 and never reused. */
 static uint64_t radv_ps5_next_obj_id;
 
+/* Work already submitted may read unbound pages; none starts until the sweep
+ * is done. */
+static void
+radv_ps5_sparse_sweep(struct radv_ps5_winsys *ws)
+{
+   if (!radv_ps5_vrange_sweep_due())
+      return;
+   struct radv_ps5_queue *const queue = ws->queue;
+   simple_mtx_lock(&queue->submit_lock);
+   if (radv_ps5_vrange_sweep_due()) {
+      if (radv_ps5_queue_wait_seq(queue, queue->submitted_seq, OS_TIMEOUT_INFINITE, "sparse sweep"))
+         radv_ps5_vrange_sweep();
+      else
+         radv_ps5_vrange_sweep_cancel();
+   }
+   simple_mtx_unlock(&queue->submit_lock);
+}
+
+static bool
+radv_ps5_buffer_alloc(uint64_t size, unsigned alignment, bool window32, bool replayable, uint64_t replay_address,
+                      struct radv_ps5_memory *out)
+{
+   return replayable ? radv_ps5_memory_alloc_replayable(size, alignment, window32, replay_address, out)
+                     : radv_ps5_memory_alloc(size, alignment, window32, out);
+}
+
 static VkResult
 radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignment, enum radeon_bo_domain domain,
                        enum radeon_bo_flag flags, unsigned priority, uint64_t replay_address,
@@ -41,12 +67,18 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
       struct radv_ps5_bo *const bo = calloc(1, sizeof(*bo));
       if (!bo)
          return VK_ERROR_OUT_OF_HOST_MEMORY;
-      if (!radv_ps5_vrange_reserve(size, flags & RADEON_FLAG_32BIT,
-                                   (flags & RADEON_FLAG_REPLAYABLE) || replay_address, replay_address,
-                                   &bo->memory)) {
+      const bool window32 = flags & RADEON_FLAG_32BIT;
+      const bool replayable = (flags & RADEON_FLAG_REPLAYABLE) || replay_address;
+      bool reserved = radv_ps5_vrange_reserve(size, window32, replayable, replay_address, &bo->memory);
+      if (!reserved && bo->memory.map_refused && radv_ps5_vrange_run_short()) {
+         radv_ps5_sparse_sweep(ws);
+         reserved = radv_ps5_vrange_reserve(size, window32, replayable, replay_address, &bo->memory);
+      }
+      if (!reserved) {
          free(bo);
          return replay_address ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
       }
+      radv_ps5_sparse_sweep(ws);
       bo->ws = ws;
       bo->flags = flags;
       bo->sparse = true;
@@ -68,10 +100,19 @@ radv_ps5_buffer_create(struct radeon_winsys *rws, uint64_t size, unsigned alignm
    struct radv_ps5_bo *const bo = calloc(1, sizeof(*bo));
    if (!bo)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
-   if (replayable ? !radv_ps5_memory_alloc_replayable(size, alignment, window32, replay_address, &bo->memory)
-                  : !radv_ps5_memory_alloc(size, alignment, window32, &bo->memory)) {
+   bool allocated = radv_ps5_buffer_alloc(size, alignment, window32, replayable, replay_address, &bo->memory);
+   /* It had memory and could not map it: the page tables may have run out. */
+   if (!allocated && bo->memory.map_refused && radv_ps5_vrange_run_short()) {
+      radv_ps5_sparse_sweep(ws);
+      allocated = radv_ps5_buffer_alloc(size, alignment, window32, replayable, replay_address, &bo->memory);
+   }
+   if (!allocated) {
       free(bo);
       return replay_address ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+   if (!window32) {
+      radv_ps5_vrange_count_memory(&bo->memory, 1);
+      radv_ps5_sparse_sweep(ws);
    }
    bo->ws = ws;
    bo->flags = flags;
@@ -126,6 +167,8 @@ radv_ps5_buffer_destroy(struct radeon_winsys *rws, struct radeon_winsys_bo *base
       p_atomic_add(&ws->allocated_gtt, -(int64_t)bo->memory.bytes);
    if (bo->placed)
       radv_ps5_memory_unmap_at(bo->placed, bo->memory.bytes, false);
+   if (!(bo->flags & RADEON_FLAG_32BIT))
+      radv_ps5_vrange_count_memory(&bo->memory, -1);
    radv_ps5_memory_free(&bo->memory);
    free(bo);
 }
@@ -247,8 +290,8 @@ radv_ps5_buffer_virtual_bind(struct radeon_winsys *rws, struct radeon_winsys_bo 
    if (!range->sparse || offset > range->memory.bytes || size > range->memory.bytes - offset)
       return VK_ERROR_UNKNOWN;
    uint8_t *const at = (uint8_t *)range->memory.cpu + offset;
-   const bool done = bo ? radv_ps5_vrange_bind(at, size, &radv_ps5_bo(bo)->memory, bo_offset)
-                        : radv_ps5_vrange_unbind(at, size);
+   const bool done =
+      radv_ps5_vrange_bind(&range->memory, offset, size, bo ? &radv_ps5_bo(bo)->memory : NULL, bo_offset);
    if (!done)
       fprintf(stderr, "radv/ps5: sparse %s of %" PRIu64 " bytes at %p failed\n", bo ? "bind" : "unbind", size,
               (void *)at);
