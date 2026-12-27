@@ -729,9 +729,16 @@ videoout_register_kind_locked(VkExtent2D extent, bool cpu, uint32_t *set_out)
       _mm_clflush(buffers + at);
    _mm_mfence();
 #else
-   buffers = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-   if (buffers == MAP_FAILED)
+   /* Aligned as the console's: the winsys imports no less than 16 KiB pages,
+    * and mmap alone promises 4 KiB ones. */
+   uint8_t *const mapped =
+      mmap(NULL, bytes + VIDEOOUT_BUFFER_ALIGNMENT, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+   if (mapped == MAP_FAILED)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   buffers = (uint8_t *)align64((uintptr_t)mapped, VIDEOOUT_BUFFER_ALIGNMENT);
+   if (buffers != mapped)
+      munmap(mapped, buffers - mapped);
+   munmap(buffers + bytes, mapped + VIDEOOUT_BUFFER_ALIGNMENT - buffers);
 #endif
 
    int result = set == 0 ? sceVideoOutSetFlipRate(out->handle, videoout_flip_rate) : 0;
