@@ -953,14 +953,21 @@ videoout_flip_thread(void *data)
       struct wsi_videoout_swapchain *chain = present.chain;
       const struct wsi_device *wsi = chain->base.wsi;
       const VkResult done = wsi->WaitForFences(chain->base.device, 1, &present.fence, VK_TRUE,
-                                               keeping ? VIDEOOUT_KEPT_POLL_NS : UINT64_MAX);
+                                               keeping ? 0 : UINT64_MAX);
 
       mtx_lock(&out->lock);
       /* The kept frame's turn may come before this one is done. */
-      if (keeping && done == VK_TIMEOUT)
+      if (keeping && done == VK_TIMEOUT) {
+         videoout_wait_briefly_locked();
          continue;
+      }
       out->queue_head = (out->queue_head + 1) % ARRAY_SIZE(out->queue);
       out->queue_count--;
+      if (videoout_covered_locked(chain)) {
+         /* Not shown: the kept frame still waits for its turn. */
+         videoout_finish_present_locked(&present);
+         continue;
+      }
       if (chain->base.present_mode != VK_PRESENT_MODE_MAILBOX_KHR) {
          videoout_flip_kept_locked();
          videoout_flip_locked(&present);
@@ -971,6 +978,7 @@ videoout_flip_thread(void *data)
       else
          videoout_flip_kept_locked();
       out->kept = present;
+      cnd_broadcast(&out->changed);
    }
    return 0;
 }
@@ -1862,8 +1870,13 @@ videoout_swapchain_destroy(struct wsi_swapchain *wsi_chain, const VkAllocationCa
 
    /* Its flips use its fences: they go first. */
    mtx_lock(&out->lock);
-   while (chain->in_flight)
-      cnd_wait(&out->changed, &out->lock);
+   while (chain->in_flight) {
+      /* A kept frame waits for the display, which may be off. */
+      if (out->kept.chain == chain && out->queue_count == 0)
+         videoout_flip_kept_locked();
+      else
+         cnd_wait(&out->changed, &out->lock);
+   }
    for (uint32_t i = 0; i < chain->base.image_count; i++)
       if (chain->images[i].acquired)
          out->buffer[chain->first + i].held = false;
