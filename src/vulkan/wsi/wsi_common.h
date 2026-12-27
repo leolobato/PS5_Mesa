@@ -167,6 +167,11 @@ struct wsi_device {
    bool has_present_wait;
 
    struct {
+      /* Offer VK_PRESENT_MODE_MAILBOX_KHR next to FIFO. */
+      bool mailbox;
+   } videoout;
+
+   struct {
       /* Don't use the commit-timing protocol for pacing */
       bool disable_timestamps;
    } wayland;

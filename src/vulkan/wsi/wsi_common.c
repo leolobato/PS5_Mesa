@@ -323,6 +323,10 @@ wsi_device_init(struct wsi_device *wsi,
          wsi->x11.strict_imageCount =
             driQueryOptionb(dri_options, "vk_x11_strict_image_count");
       }
+      if (driCheckOption(dri_options, "vk_wsi_videoout_mailbox", DRI_BOOL)) {
+         wsi->videoout.mailbox =
+            driQueryOptionb(dri_options, "vk_wsi_videoout_mailbox");
+      }
 #endif
 
    }

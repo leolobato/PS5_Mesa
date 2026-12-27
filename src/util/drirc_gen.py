@@ -393,6 +393,8 @@ def add_common_vk_wsi_options(debug_options, performance_options, defaults=None)
           "Force VkSwapchainCreateInfoKHR::imageExtent to be VkSurfaceCapabilities2KHR::currentExtent"),
         B("vk_wsi_disable_unordered_submits", defaults.get("vk_wsi_disable_unordered_submits", False),
           "Disable unordered WSI submits to workaround application synchronization bugs"),
+        B("vk_wsi_videoout_mailbox", defaults.get("vk_wsi_videoout_mailbox", False),
+          "Let the PlayStation 5's VideoOut WSI offer VK_PRESENT_MODE_MAILBOX_KHR, for an application that needs to present faster than the display refreshes"),
         B("vk_x11_ignore_suboptimal", defaults.get("vk_x11_ignore_suboptimal", False),
           "Force the X11 WSI to never report VK_SUBOPTIMAL_KHR"),
     ])

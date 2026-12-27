@@ -37,7 +37,8 @@
  * it, scaled to fit with its aspect ratio kept and centred, the bars black.
  *
  * A present waits for the frame on a thread and flips it with
- * sceVideoOutSubmitFlip at the next vblank; FIFO is the only present mode. A
+ * sceVideoOutSubmitFlip at the next vblank; FIFO is the only present mode,
+ * but for an application Mesa's drirc gives vk_wsi_videoout_mailbox. A
  * title may ask VideoOut to show each flip for two or three vblanks
  * (wsi_videoout_set_flip_rate), or name a frame rate (PS5_VIDEOOUT_FRAME_RATE,
  * wsi_videoout_set_frame_rate) that the output's rate, once known, turns into
@@ -45,6 +46,13 @@
  * acquire takes a buffer that is neither on screen, nor waiting for its flip
  * to show, nor held by an application, the one flipped longest ago, and waits
  * for a flip or a vblank when none is.
+ *
+ * MAILBOX is for an application that must present faster than the display
+ * refreshes, as DEATHLOOP does while it loads. VideoOut cannot take a flip
+ * back, so only one is submitted ahead of the display: a frame done while it
+ * waits to show is kept, a newer one replaces it, and the newest is flipped
+ * once the display took the last. Such a swapchain has all of its set's
+ * buffers, so the application always has one to draw into.
  *
  * One swapchain is on screen at a time. A new one replaces another through
  * oldSwapchain, or takes the display from one that has never presented: a
@@ -133,6 +141,9 @@
  * presenting: CPU frames show, a swapchain made next takes the display from
  * it, and one it covers shows again. */
 #define VIDEOOUT_CPU_IDLE_NS UINT64_C(150000000)
+/* How often a frame kept for a MAILBOX swapchain asks whether the display
+ * took the flip before it: well under the 8.342 ms between two vblanks. */
+#define VIDEOOUT_KEPT_POLL_NS 500000
 /* param.json's attribute3 bit for 120 Hz output. PS5_Vulkan R31/R92 declared it with 0x80000
  * (a 120 Hz mode that requires VRR), which turns the system's VRR off; retail titles with VRR
  * declare 0x40 with 0x40000. VideoOut itself grants mode 15 or refuses it. */
@@ -158,6 +169,30 @@ struct ps5_video_out_buffer {
 };
 
 static int64_t host_shown_argument;
+
+/* MESA_VK_VIDEOOUT_HOST_FLIP_US set: a display that refreshes every that many
+ * microseconds and takes one flip each time, in order, for a host test of
+ * what waits for it. Unset, flips show at once. */
+#define HOST_FLIPS 64
+static struct {
+   int64_t argument;
+   uint64_t shown_ns;
+} host_flip[HOST_FLIPS];
+static uint32_t host_flip_count;
+
+static uint64_t
+host_flip_period_ns(void)
+{
+   const char *const value = getenv("MESA_VK_VIDEOOUT_HOST_FLIP_US");
+   return value != NULL ? strtoull(value, NULL, 10) * 1000 : 0;
+}
+
+/* The first vblank after a time. */
+static uint64_t
+host_next_vblank_ns(uint64_t ns, uint64_t period)
+{
+   return (ns / period + 1) * period;
+}
 
 static int
 sceVideoOutOpen(int32_t user, int32_t bus, int32_t index, const void *parameter)
@@ -201,13 +236,27 @@ sceVideoOutSubmitFlip(int32_t handle, int32_t buffer_index, uint32_t mode, int64
 {
    if (getenv("MESA_VK_VIDEOOUT_HOST_LOG"))
       fprintf(stderr, "videoout-host: flip buffer %d argument %" PRId64 "\n", buffer_index, argument);
-   host_shown_argument = argument;
+   const uint64_t period = host_flip_period_ns();
+   if (period == 0) {
+      host_shown_argument = argument;
+      return 0;
+   }
+   uint64_t after = os_time_get_nano();
+   if (host_flip_count > 0)
+      after = MAX2(after, host_flip[(host_flip_count - 1) % HOST_FLIPS].shown_ns);
+   host_flip[host_flip_count % HOST_FLIPS].argument = argument;
+   host_flip[host_flip_count % HOST_FLIPS].shown_ns = host_next_vblank_ns(after, period);
+   host_flip_count++;
    return 0;
 }
 
 static int
 sceVideoOutGetFlipStatus(int32_t handle, uint64_t status[PS5_VIDEO_OUT_FLIP_STATUS_WORDS])
 {
+   const uint64_t now = os_time_get_nano();
+   for (uint32_t i = 0; i < MIN2(host_flip_count, HOST_FLIPS); i++)
+      if (host_flip[i].shown_ns <= now)
+         host_shown_argument = MAX2(host_shown_argument, host_flip[i].argument);
    memset(status, 0, PS5_VIDEO_OUT_FLIP_STATUS_WORDS * sizeof(uint64_t));
    status[PS5_VIDEO_OUT_FLIP_STATUS_SHOWN_ARGUMENT] = host_shown_argument;
    return 0;
@@ -229,6 +278,12 @@ host_high_vblank_us(void)
 static int
 sceVideoOutWaitVblank(int32_t handle)
 {
+   const uint64_t period = host_flip_period_ns();
+   if (period != 0) {
+      const uint64_t now = os_time_get_nano();
+      os_time_sleep((host_next_vblank_ns(now, period) - now) / 1000 + 1);
+      return 0;
+   }
    os_time_sleep(host_vblank_us);
    return 0;
 }
@@ -343,6 +398,9 @@ struct wsi_videoout_output {
    thrd_t thread;
    struct wsi_videoout_present queue[VIDEOOUT_BUFFERS * 2];
    uint32_t queue_head, queue_count;
+   /* A MAILBOX swapchain's newest frame, done, kept until the display took
+    * the flip before it; its chain is NULL while there is none. */
+   struct wsi_videoout_present kept;
 };
 
 static struct wsi_videoout_output videoout_output = {
@@ -816,45 +874,103 @@ videoout_covered_locked(const struct wsi_videoout_swapchain *chain)
    return false;
 }
 
-/* The flip thread: each present's flip once its frame is done, in order. */
+/* A present's frame is done with: flipped, or dropped. */
+static void
+videoout_finish_present_locked(const struct wsi_videoout_present *present)
+{
+   videoout_output.buffer[present->buffer].pending = false;
+   present->chain->in_flight--;
+   present->chain->flip_ns = os_time_get_nano();
+   cnd_broadcast(&videoout_output.changed);
+}
+
+/* Flips a present whose frame is done. */
+static void
+videoout_flip_locked(const struct wsi_videoout_present *present)
+{
+   struct wsi_videoout_output *out = &videoout_output;
+   if (videoout_covered_locked(present->chain)) {
+      /* A swapchain above it presents: its frame is done and not shown. */
+   } else {
+      const int64_t argument = out->flip_argument + 1;
+      const int result = sceVideoOutSubmitFlip(out->handle, (int32_t)present->buffer,
+                                               PS5_VIDEO_OUT_FLIP_VSYNC, argument);
+      if (result == 0) {
+         out->flip_argument = argument;
+         out->buffer[present->buffer].argument = argument;
+         out->swapchain_flip_ns = os_time_get_nano();
+         out->shown = present->chain;
+      } else {
+         fprintf(stderr, "wsi/videoout: sceVideoOutSubmitFlip(%u) failed: 0x%08x\n", present->buffer,
+                 (unsigned)result);
+      }
+   }
+   videoout_finish_present_locked(present);
+}
+
+/* Flips the frame kept for a MAILBOX swapchain, if there is one. */
+static void
+videoout_flip_kept_locked(void)
+{
+   if (videoout_output.kept.chain) {
+      const struct wsi_videoout_present kept = videoout_output.kept;
+      videoout_output.kept.chain = NULL;
+      videoout_flip_locked(&kept);
+   }
+}
+
+/* Lets the output's other threads change it for a moment. */
+static void
+videoout_wait_briefly_locked(void)
+{
+   mtx_unlock(&videoout_output.lock);
+   os_time_sleep(VIDEOOUT_KEPT_POLL_NS / 1000);
+   mtx_lock(&videoout_output.lock);
+}
+
+/* The flip thread: each present's flip once its frame is done, in order; a
+ * MAILBOX swapchain's only once the display took the flip before it, and
+ * only its newest frame's. */
 static int
 videoout_flip_thread(void *data)
 {
    struct wsi_videoout_output *out = &videoout_output;
    mtx_lock(&out->lock);
    for (;;) {
-      while (out->queue_count == 0)
-         cnd_wait(&out->changed, &out->lock);
+      if (out->kept.chain && videoout_shown_argument_locked() >= out->flip_argument)
+         videoout_flip_kept_locked();
+      if (out->queue_count == 0) {
+         if (out->kept.chain)
+            videoout_wait_briefly_locked();
+         else
+            cnd_wait(&out->changed, &out->lock);
+         continue;
+      }
       const struct wsi_videoout_present present = out->queue[out->queue_head];
+      const bool keeping = out->kept.chain != NULL;
       mtx_unlock(&out->lock);
 
       struct wsi_videoout_swapchain *chain = present.chain;
       const struct wsi_device *wsi = chain->base.wsi;
-      wsi->WaitForFences(chain->base.device, 1, &present.fence, VK_TRUE, UINT64_MAX);
+      const VkResult done = wsi->WaitForFences(chain->base.device, 1, &present.fence, VK_TRUE,
+                                               keeping ? VIDEOOUT_KEPT_POLL_NS : UINT64_MAX);
 
       mtx_lock(&out->lock);
-      if (videoout_covered_locked(chain)) {
-         /* A swapchain above it presents: its frame is done and not shown. */
-      } else {
-         const int64_t argument = out->flip_argument + 1;
-         const int result = sceVideoOutSubmitFlip(out->handle, (int32_t)present.buffer,
-                                                  PS5_VIDEO_OUT_FLIP_VSYNC, argument);
-         if (result == 0) {
-            out->flip_argument = argument;
-            out->buffer[present.buffer].argument = argument;
-            out->swapchain_flip_ns = os_time_get_nano();
-            out->shown = chain;
-         } else {
-            fprintf(stderr, "wsi/videoout: sceVideoOutSubmitFlip(%u) failed: 0x%08x\n", present.buffer,
-                    (unsigned)result);
-         }
-      }
-      out->buffer[present.buffer].pending = false;
+      /* The kept frame's turn may come before this one is done. */
+      if (keeping && done == VK_TIMEOUT)
+         continue;
       out->queue_head = (out->queue_head + 1) % ARRAY_SIZE(out->queue);
       out->queue_count--;
-      chain->in_flight--;
-      chain->flip_ns = os_time_get_nano();
-      cnd_broadcast(&out->changed);
+      if (chain->base.present_mode != VK_PRESENT_MODE_MAILBOX_KHR) {
+         videoout_flip_kept_locked();
+         videoout_flip_locked(&present);
+         continue;
+      }
+      if (out->kept.chain == chain)
+         videoout_finish_present_locked(&out->kept);
+      else
+         videoout_flip_kept_locked();
+      out->kept = present;
    }
    return 0;
 }
@@ -868,7 +984,7 @@ static bool
 videoout_cpu_idle_locked(void)
 {
    const struct wsi_videoout_output *out = &videoout_output;
-   return out->opened && out->handle >= 0 && out->queue_count == 0 &&
+   return out->opened && out->handle >= 0 && out->queue_count == 0 && !out->kept.chain &&
           os_time_get_nano() - out->swapchain_flip_ns >= VIDEOOUT_CPU_IDLE_NS;
 }
 
@@ -1215,7 +1331,7 @@ videoout_surface_get_capabilities2(VkIcdSurfaceBase *icd_surface, struct wsi_dev
          break;
       }
       case VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR: {
-         /* FIFO only. */
+         /* No mode can be changed to another without a new swapchain. */
          VkSurfacePresentModeCompatibilityKHR *compat = (void *)ext;
          if (compat->pPresentModes) {
             if (compat->presentModeCount) {
@@ -1278,6 +1394,10 @@ videoout_surface_get_present_modes(VkIcdSurfaceBase *surface, struct wsi_device 
    VK_OUTARRAY_MAKE_TYPED(VkPresentModeKHR, out, pPresentModes, pPresentModeCount);
    vk_outarray_append_typed(VkPresentModeKHR, &out, mode)
       *mode = VK_PRESENT_MODE_FIFO_KHR;
+   if (wsi_device->videoout.mailbox) {
+      vk_outarray_append_typed(VkPresentModeKHR, &out, mode)
+         *mode = VK_PRESENT_MODE_MAILBOX_KHR;
+   }
    return vk_outarray_status(&out);
 }
 
@@ -1639,7 +1759,11 @@ videoout_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain, const VkA
          mtx_unlock(&out->lock);
          return VK_TIMEOUT;
       }
-      if (vblank) {
+      if (chain->base.present_mode == VK_PRESENT_MODE_MAILBOX_KHR) {
+         /* A frame done frees one, its own or the one it replaces, sooner
+          * than a vblank does. */
+         videoout_wait_briefly_locked();
+      } else if (vblank) {
          /* A flip still to show frees one at a vblank. */
          const int handle = out->handle;
          mtx_unlock(&out->lock);
@@ -1835,9 +1959,17 @@ videoout_surface_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device
    /* Three at least, so one can be drawn while one is shown and one waits
     * for its flip; exactly the count asked for (the surface's minimum at
     * least) for an application with vk_x11_strict_image_count, which refuses
-    * a swapchain with more images than it asked for. */
+    * a swapchain with more images than it asked for. A MAILBOX one has them
+    * all: one is shown, one flipped, one kept, and two are left to draw. */
+   const VkPresentModeKHR present_mode =
+      wsi_device->videoout.mailbox &&
+            wsi_swapchain_get_present_mode(wsi_device, pCreateInfo) == VK_PRESENT_MODE_MAILBOX_KHR
+         ? VK_PRESENT_MODE_MAILBOX_KHR
+         : VK_PRESENT_MODE_FIFO_KHR;
    const uint32_t num_images = wsi_device->x11.strict_imageCount ? MAX2(pCreateInfo->minImageCount, 2)
-                                                                 : MAX2(pCreateInfo->minImageCount, 3);
+                               : present_mode == VK_PRESENT_MODE_MAILBOX_KHR
+                                  ? VIDEOOUT_BUFFERS
+                                  : MAX2(pCreateInfo->minImageCount, 3);
    mtx_lock(&out->lock);
    struct wsi_videoout_swapchain *old =
       (struct wsi_videoout_swapchain *)wsi_swapchain_from_handle(pCreateInfo->oldSwapchain);
@@ -1869,7 +2001,7 @@ videoout_surface_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device
    chain->base.release_images = videoout_swapchain_release_images;
    chain->base.queue_present = videoout_swapchain_queue_present;
    chain->base.wait_for_present = videoout_swapchain_wait_for_present;
-   chain->base.present_mode = VK_PRESENT_MODE_FIFO_KHR;
+   chain->base.present_mode = present_mode;
    chain->base.image_count = num_images;
    chain->set = set;
    chain->first = set * VIDEOOUT_BUFFERS;
