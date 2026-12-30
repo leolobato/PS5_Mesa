@@ -14,8 +14,8 @@
  * 0x80290005 ("Buffer Resolution Error"). A swapchain of one of the taken
  * sizes is its framebuffers. Any other size renders into images of its own,
  * and each present blits the image into a framebuffer of the smallest taken
- * size that holds it: scaled to fit, keeping its aspect ratio, centred, with
- * black bars where the shapes differ.
+ * size that holds it, or of the largest when none does: scaled to fit, keeping
+ * its aspect ratio, centred, with black bars where the shapes differ.
  */
 
 #ifndef WSI_COMMON_VIDEOOUT_SCALE_H

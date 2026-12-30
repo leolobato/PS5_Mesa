@@ -31,10 +31,13 @@
  * host memory (VK_EXT_external_memory_host) and laid out as the display takes them (the
  * device's display swizzle, radeon_info), so a device made again, as
  * RetroArch makes one for each core, presents where the last one did and the
- * screen keeps its last frame in between. A swapchain of any other size up to
- * the mode's renders into images of its own, and each present blits its image
- * on the presenting queue into a buffer of the smallest taken size that holds
- * it, scaled to fit with its aspect ratio kept and centred, the bars black.
+ * screen keeps its last frame in between. A swapchain of any other size
+ * renders into images of its own, and each present blits its image on the
+ * presenting queue into a buffer of the smallest taken size that holds it, or
+ * of the largest when none does, scaled to fit with its aspect ratio kept and
+ * centred, the bars black. A size above the mode's is no mistake: Wine requires
+ * a swapchain of its window's size, and a 3840x2160 window that still has its
+ * frame, as Path of Exile 2's has at its start, measures 3848x2194.
  *
  * A present waits for the frame on a thread and flips it with
  * sceVideoOutSubmitFlip at the next vblank; FIFO is the only present mode,
@@ -1301,10 +1304,10 @@ videoout_surface_get_capabilities2(VkIcdSurfaceBase *icd_surface, struct wsi_dev
 
    c->minImageCount = 2;
    c->maxImageCount = VIDEOOUT_BUFFERS;
-   /* The mode's size, and any smaller one, which VideoOut stretches to it. */
+   /* The mode's size, and any other an image can have, scaled to it. */
    c->currentExtent = videoout_extent;
    c->minImageExtent = (VkExtent2D){1, 1};
-   c->maxImageExtent = videoout_extent;
+   c->maxImageExtent = (VkExtent2D){wsi_device->maxImageDimension2D, wsi_device->maxImageDimension2D};
    c->maxImageArrayLayers = 1;
    c->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
    c->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
@@ -1952,9 +1955,13 @@ videoout_surface_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device
 
    assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR);
    const VkExtent2D extent = pCreateInfo->imageExtent;
-   if (extent.width == 0 || extent.height == 0 || extent.width > VIDEOOUT_WIDTH || extent.height > VIDEOOUT_HEIGHT ||
-       pCreateInfo->minImageCount > VIDEOOUT_BUFFERS || !wsi_device->GetMemoryHostPointerPropertiesEXT)
+   if (extent.width == 0 || extent.height == 0 || extent.width > wsi_device->maxImageDimension2D ||
+       extent.height > wsi_device->maxImageDimension2D || pCreateInfo->minImageCount > VIDEOOUT_BUFFERS ||
+       !wsi_device->GetMemoryHostPointerPropertiesEXT) {
+      fprintf(stderr, "wsi/videoout: a %ux%u swapchain of %u images is not possible\n", extent.width, extent.height,
+              pCreateInfo->minImageCount);
       return VK_ERROR_INITIALIZATION_FAILED;
+   }
 
    /* The output in the surface's mode: a mode other than the output's was not
     * offered. */
@@ -1964,7 +1971,7 @@ videoout_surface_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device
       return VK_ERROR_INITIALIZATION_FAILED;
 
    /* A size VideoOut takes is its framebuffers; any other is blitted into
-    * framebuffers of the smallest taken size that holds it. */
+    * framebuffers of the smallest taken size that holds it, or the largest. */
    const VkExtent2D target = wsi_videoout_target_extent(extent);
    const bool scaled = !wsi_videoout_extent_equal(target, extent);
 
