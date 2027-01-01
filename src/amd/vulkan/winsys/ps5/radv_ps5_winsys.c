@@ -60,12 +60,16 @@ radv_ps5_queue_get(void)
 uint64_t
 radv_ps5_queue_poll(struct radv_ps5_queue *queue)
 {
-   const uint64_t submitted = p_atomic_read(&queue->submitted_seq);
    /* The marker holds the low 32 bits of the newest sequence the GPU has run.
     * Its CPU cache line may hold an older value, so it is evicted before the
     * read, as ps5vk's marker poll does. */
    radv_ps5_cpu_flush((const void *)queue->marker, sizeof(*queue->marker));
    const uint32_t marker = *queue->marker;
+   /* Read after the marker: another thread may submit, and the GPU finish,
+    * between the two reads. A submitted sequence read first could then be
+    * behind the marker, the difference below would wrap, and completed_seq
+    * would say for good that the GPU has run everything. */
+   const uint64_t submitted = p_atomic_read(&queue->submitted_seq);
    /* The GPU never lags the CPU by 2^32 submissions, so the newest sequence
     * with these low bits that is not past the submitted one is the one. */
    const uint64_t completed = submitted - (uint32_t)((uint32_t)submitted - marker);
