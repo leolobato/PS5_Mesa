@@ -705,9 +705,12 @@ radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint
       .words = words,
       .word_count = count,
    };
-   int32_t result = sceAgcDriverSubmitDcb(&description);
-   if (result != 0)
-      return result;
+   return sceAgcDriverSubmitDcb(&description);
+}
+
+int
+radv_ps5_suspend_point(void)
+{
    /* Without the suspend point the console starts a submission up to a
     * refresh late (PS5_Vulkan R68). */
    return sceAgcSuspendPoint();
@@ -1101,6 +1104,12 @@ radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint
    /* Nothing runs the words on a PC; the submission completes at once. */
    if (marker)
       *marker = marker_value;
+   return 0;
+}
+
+int
+radv_ps5_suspend_point(void)
+{
    return 0;
 }
 

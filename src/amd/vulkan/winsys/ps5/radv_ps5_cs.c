@@ -424,7 +424,7 @@ radv_ps5_read_gpu_clock(void)
    words[6] = 0;
    words[7] = 0;
    uint64_t clock = 0;
-   if (radv_ps5_submit(words, 8, NULL, 0) == 0) {
+   if (radv_ps5_submit(words, 8, NULL, 0) == 0 && radv_ps5_suspend_point() == 0) {
       const int64_t deadline = os_time_get_nano() + INT64_C(1000000000);
       do {
          radv_ps5_cpu_flush((const void *)value, sizeof(*value));
@@ -841,15 +841,18 @@ radv_ps5_submit_segment(struct radv_ps5_queue *queue, const struct radv_winsys_s
    record->submitted_ns = os_time_get_nano();
    p_atomic_set(&queue->agc_submit_ns, record->submitted_ns);
    p_atomic_set(&queue->agc_submit_seq, seq);
+   const uint64_t completed = radv_ps5_queue_poll(queue);
    for (unsigned i = 0; i < parts && submitted == 0; i++) {
       const uint32_t start = *util_dynarray_element(&starts, uint32_t, i);
       const uint32_t stop = i + 1 < parts ? *util_dynarray_element(&starts, uint32_t, i + 1) : count;
       submitted = radv_ps5_submit(words + start, stop - start, queue->marker, (uint32_t)seq);
    }
+   if (submitted == 0)
+      submitted = radv_ps5_queue_suspend_point(queue, completed);
    p_atomic_set(&queue->agc_submit_seq, 0);
    util_dynarray_fini(&starts);
    if (submitted != 0) {
-      fprintf(stderr, "radv/ps5: sceAgcDriverSubmitDcb failed: 0x%08x\n", (unsigned)submitted);
+      fprintf(stderr, "radv/ps5: the submission failed: 0x%08x\n", (unsigned)submitted);
       return VK_ERROR_DEVICE_LOST;
    }
    return VK_SUCCESS;
