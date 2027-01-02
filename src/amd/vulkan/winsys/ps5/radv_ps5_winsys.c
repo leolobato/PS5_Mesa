@@ -18,6 +18,7 @@
 #include "util/os_time.h"
 #include "util/u_atomic.h"
 #include "util/u_math.h"
+#include "util/u_thread.h"
 #include "ac_linux_drm.h"
 #include "sid.h"
 
@@ -26,6 +27,65 @@
 static struct radv_ps5_queue radv_ps5_queue_storage;
 static struct radv_ps5_queue *radv_ps5_queue_instance;
 static once_flag radv_ps5_queue_once = ONCE_FLAG_INIT;
+
+/* How often the thread below looks whether the GPU has caught up. */
+#define RADV_PS5_SUSPEND_POLL_US 100
+
+/* A suspend point makes the console start what was submitted. One that comes
+ * while the GPU still runs earlier work keeps the submitting thread in the
+ * call for milliseconds, in which nothing more is queued and the GPU runs
+ * dry. So a submission is followed by a suspend point only if the GPU has
+ * finished everything the previous suspend point followed; otherwise the
+ * suspend point is owed, and the thread below passes it as soon as that work
+ * is done. */
+static void
+radv_ps5_queue_set_suspend_owed(struct radv_ps5_queue *queue, bool owed)
+{
+   mtx_lock(&queue->suspend_lock);
+   queue->suspend_owed = owed;
+   if (owed)
+      cnd_signal(&queue->suspend_cond);
+   mtx_unlock(&queue->suspend_lock);
+}
+
+int
+radv_ps5_queue_suspend_point(struct radv_ps5_queue *queue, uint64_t completed)
+{
+   if (queue->suspend_thread && completed < queue->suspend_seq) {
+      radv_ps5_queue_set_suspend_owed(queue, true);
+      return 0;
+   }
+   queue->suspend_seq = queue->submitted_seq;
+   if (queue->suspend_thread)
+      radv_ps5_queue_set_suspend_owed(queue, false);
+   return radv_ps5_suspend_point();
+}
+
+static int
+radv_ps5_queue_suspend_thread(void *data)
+{
+   struct radv_ps5_queue *const queue = data;
+   u_thread_setname("radv-suspend");
+   for (;;) {
+      mtx_lock(&queue->suspend_lock);
+      while (!queue->suspend_owed)
+         cnd_wait(&queue->suspend_cond, &queue->suspend_lock);
+      mtx_unlock(&queue->suspend_lock);
+
+      /* With submit_lock held nothing is submitted between the poll's two
+       * reads, and the suspend point follows everything submitted so far. */
+      simple_mtx_lock(&queue->submit_lock);
+      if (queue->suspend_owed && radv_ps5_queue_poll(queue) >= queue->suspend_seq) {
+         queue->suspend_seq = queue->submitted_seq;
+         radv_ps5_queue_set_suspend_owed(queue, false);
+         const int result = radv_ps5_suspend_point();
+         if (result != 0)
+            fprintf(stderr, "radv/ps5: sceAgcSuspendPoint failed: 0x%08x\n", (unsigned)result);
+      }
+      simple_mtx_unlock(&queue->submit_lock);
+      radv_ps5_sleep_us(RADV_PS5_SUSPEND_POLL_US);
+   }
+}
 
 static void
 radv_ps5_queue_create(void)
@@ -47,6 +107,13 @@ radv_ps5_queue_create(void)
    simple_mtx_init(&queue->submit_lock, mtx_plain);
    mtx_init(&queue->sync_lock, mtx_plain);
    cnd_init(&queue->sync_cond);
+   mtx_init(&queue->suspend_lock, mtx_plain);
+   cnd_init(&queue->suspend_cond);
+   /* Without the thread every submission gets its suspend point at once. */
+   thrd_t thread;
+   queue->suspend_thread = thrd_create(&thread, radv_ps5_queue_suspend_thread, queue) == thrd_success;
+   if (queue->suspend_thread)
+      thrd_detach(thread);
    radv_ps5_queue_instance = queue;
 }
 

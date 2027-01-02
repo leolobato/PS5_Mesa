@@ -81,6 +81,15 @@ struct radv_ps5_queue {
    /* Waiters for a sync object to be submitted for signalling. */
    mtx_t sync_lock;
    cnd_t sync_cond;
+
+   /* The newest submission a suspend point has followed (submit_lock), and
+    * whether later ones are owed theirs (suspend_lock, taken inside
+    * submit_lock by whoever changes it): radv_ps5_queue_suspend_point. */
+   uint64_t suspend_seq;
+   bool suspend_owed;
+   bool suspend_thread;
+   mtx_t suspend_lock;
+   cnd_t suspend_cond;
 };
 
 /* The breadcrumb word in the marker's page (RADV_PS5_TRACE, radv_ps5_cs.c):
@@ -210,6 +219,10 @@ struct radv_ps5_ctx {
 
 /* Completion: the sequence the GPU has run up to, read from the marker. */
 uint64_t radv_ps5_queue_poll(struct radv_ps5_queue *queue);
+/* The suspend point of a submission that was just handed over, with
+ * submit_lock held; completed is the queue's poll from before the hand-over.
+ * 0 or the system software's error. */
+int radv_ps5_queue_suspend_point(struct radv_ps5_queue *queue, uint64_t completed);
 /* Waits until the GPU has run seq, or until abs_timeout_ns (os_time_get_nano's
  * clock); false on timeout, or when the GPU stops making progress, which is
  * reported once with what it was running. waiter names the caller in that
