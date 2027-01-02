@@ -152,9 +152,13 @@ radv_ps5_queue_poll(struct radv_ps5_queue *queue)
  * means the GPU is not running it: the device is lost (ps5vk gives up after 2 s;
  * a conformance run's heaviest cases need more). */
 #define RADV_PS5_STALL_NS (UINT64_C(10) * 1000000000)
-/* Before sleeping, the marker is checked in a loop for this long: most waits
- * end well inside a millisecond (PS5_Vulkan R36). */
-#define RADV_PS5_SPIN_NS UINT64_C(1500000)
+/* Before sleeping, the marker is checked in a loop for this long, for work
+ * that is almost done. The sleeps after it start short and double up to the
+ * longest: most waits end well inside a millisecond (PS5_Vulkan R36), and a
+ * thread that checks in a loop for all of that keeps a core from the title. */
+#define RADV_PS5_SPIN_NS UINT64_C(30000)
+#define RADV_PS5_WAIT_FIRST_US 50
+#define RADV_PS5_WAIT_LONGEST_US 200
 
 /* How many submissions still in flight a stall report describes, how many of
  * the stuck one's waits it lists, how many it reads, and how many words of the
@@ -751,6 +755,7 @@ radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs
       return true;
    uint64_t now = os_time_get_nano();
    const uint64_t spin_until = now + RADV_PS5_SPIN_NS;
+   unsigned sleep_us = RADV_PS5_WAIT_FIRST_US;
    uint64_t progress_at = now;
    uint64_t last = completed;
    for (;;) {
@@ -767,10 +772,12 @@ radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs
          radv_ps5_queue_report_stall(queue, seq, waiter, now - progress_at);
          return false;
       }
-      if (now < spin_until)
+      if (now < spin_until) {
          __builtin_ia32_pause();
-      else
-         radv_ps5_sleep_us(1000);
+      } else {
+         radv_ps5_sleep_us(sleep_us);
+         sleep_us = MIN2(sleep_us * 2, RADV_PS5_WAIT_LONGEST_US);
+      }
    }
 }
 
